@@ -2,8 +2,9 @@
 
   packet-test prove --repo R --diff D --out packet.json -- CMD...
       Claim check + sandbox run + result verification, sealed into
-      one proof packet. Exit 0 = packet holds, 1 = a leg failed,
-      2 = a leg could not run (nothing sealed).
+      one proof packet. Exit 0 = packet holds (no flags, no
+      must-confirm, nothing uncheckable), 1 = a leg failed or was
+      weakened, 2 = a leg could not run (nothing sealed).
   packet-test verify packet.json --repo R
       Re-derive the packet: digest, claim re-run, sandbox replay,
       lie detectors. Exit 0 = holds, 1 = fails, 2 = unreadable.
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 
 from . import __version__
@@ -74,11 +76,18 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("packet")
     v.add_argument("--repo", required=True)
     v.add_argument("--no-replay", action="store_true",
-                   help="skip the sandbox replay (result leg reports "
-                        "reproducibility uncheckable)")
+                   help="skip the sandbox replay (weakened: "
+                        "reproducibility uncheckable, never holds)")
     v.add_argument("--no-rerun", action="store_true",
                    help="skip re-running the claim leg from its "
-                        "embedded inputs")
+                        "embedded inputs (weakened: never holds)")
+    v.add_argument("--expect-command", metavar="CMD",
+                   help="bind the packet to this exact command, e.g. "
+                        "--expect-command 'python3 -m unittest "
+                        "discover -v'; mismatch fails verify")
+    v.add_argument("--allow-packet-caps", action="store_true",
+                   help="replay under the packet's own caps instead "
+                        "of clamping to the verify defaults")
 
     args = parser.parse_args(argv)
     if args.action == "prove":
@@ -94,9 +103,17 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(lines))
         return 0 if packet["verdict"]["holds"] else 1
     if args.action == "verify":
-        ok, lines = verify(args.packet, args.repo,
-                           replay=not args.no_replay,
-                           rerun_claim=not args.no_rerun)
+        try:
+            ok, lines = verify(
+                args.packet, args.repo,
+                replay=not args.no_replay,
+                rerun_claim=not args.no_rerun,
+                expect_command=(shlex.split(args.expect_command)
+                                if args.expect_command else None),
+                allow_packet_caps=args.allow_packet_caps)
+        except ProveRefused as exc:
+            print(f"packet-test verify: {exc}", file=sys.stderr)
+            return 2
         print("\n".join(lines))
         return 0 if ok else 1
     return 2

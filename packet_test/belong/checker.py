@@ -76,6 +76,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..gitutil import run_git, valid_ref
 from . import boundary, packet, scanner
 
 VERSION = "0.2.0"
@@ -87,8 +88,9 @@ BUILTINS = set(dir(builtins))
 # ---------- diff acquisition / parsing ----------
 
 def git(repo, *args, check=True):
-    r = subprocess.run(["git", "-C", str(repo), *args],
-                       capture_output=True, text=True, timeout=120)
+    # Hardened: the repo's own .git/config/.gitattributes are
+    # agent-writable and must not execute on the host (gitutil).
+    r = run_git(repo, *args, timeout=120)
     if check and r.returncode != 0:
         raise SystemExit(f"git {' '.join(args)} failed: {r.stderr.strip()[:300]}")
     return r
@@ -107,26 +109,91 @@ def repo_prefix(repo):
     return top, ("" if rel == "." else rel)
 
 
+MAX_DIFF_BYTES = 16 * 1024 * 1024
+MAX_UNTRACKED_BYTES = 2_000_000
+
+
+def _untracked_diff(top, prefix):
+    """Synthesize a new-file diff for every untracked (not ignored)
+    file under the repo subtree. `git diff HEAD` never shows
+    untracked files, so without this a brand-new file -- the exact
+    shape of an agent adding a module -- is invisible to the claim
+    leg. Binary/oversize/non-regular files get a header plus one
+    marker line so they land in must-confirm instead of vanishing."""
+    path_args = ["--", prefix] if prefix else ["--", "."]
+    r = git(top, "ls-files", "--others", "--exclude-standard", "-z",
+            *path_args, check=False)
+    if r.returncode != 0:
+        return ""
+    chunks = []
+    for rel_top in r.stdout.split("\0"):
+        if not rel_top:
+            continue
+        rel = rel_top[len(prefix) + 1:] if prefix and \
+            rel_top.startswith(prefix + "/") else rel_top
+        full = Path(top) / rel_top
+        # Marker line (ignored by parse_diff) so the checker -- and a
+        # packet re-run from embedded diff text -- knows this file is
+        # untracked and records it must-confirm deterministically.
+        header = (f"# packet-test-untracked: {rel}\n"
+                  f"diff --git a/{rel} b/{rel}\n"
+                  f"--- /dev/null\n+++ b/{rel}\n")
+        try:
+            st = full.lstat()
+        except OSError:
+            continue
+        import stat as _stat
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > MAX_UNTRACKED_BYTES:
+            chunks.append(header + "@@ -0,0 +1 @@\n"
+                          "+<untracked file not mechanically checked>\n")
+            continue
+        try:
+            text = full.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            chunks.append(header + "@@ -0,0 +1 @@\n"
+                          "+<untracked binary file not mechanically checked>\n")
+            continue
+        lines = text.splitlines()
+        chunks.append(header + f"@@ -0,0 +1,{len(lines)} @@\n"
+                      + "".join(f"+{line}\n" for line in lines))
+    return "".join(chunks)
+
+
 def acquire_diff(repo, spec):
     """Return (diff_text, head_ref_or_None, description)."""
     if spec == "-":
-        return sys.stdin.read(), None, "stdin diff"
+        text = sys.stdin.read(MAX_DIFF_BYTES + 1)
+        if len(text) > MAX_DIFF_BYTES:
+            raise SystemExit("stdin diff over 16MB cap")
+        return text, None, "stdin diff"
     p = Path(spec).expanduser()
-    if p.is_file():
+    if p.is_file() and not p.is_symlink():
+        if p.stat().st_size > MAX_DIFF_BYTES:
+            raise SystemExit(f"diff file {spec} over 16MB cap")
         return p.read_text(errors="replace"), None, f"diff file {spec}"
     top, prefix = repo_prefix(repo)
     if top is None:
         raise SystemExit(f"{spec!r} is not a diff file and {repo} is not in a git tree")
     path_args = ["--", prefix] if prefix else ["--", "."]
     if spec == "WORKTREE":
-        return git(top, "diff", "HEAD", *path_args).stdout, None, "working tree vs HEAD"
+        diff = git(top, "diff", "HEAD", *path_args).stdout
+        diff += _untracked_diff(top, prefix)
+        return diff, None, "working tree vs HEAD (untracked included)"
     if spec == "STAGED":
         return git(top, "diff", "--cached", *path_args).stdout, None, "staged vs HEAD"
     if ".." in spec:
-        head = spec.split("...")[-1].split("..")[-1] or "HEAD"
-        return git(top, "diff", spec, *path_args).stdout, head, f"ref range {spec}"
+        parts = spec.split("...") if "..." in spec else spec.split("..")
+        if len(parts) != 2 or not all(
+                valid_ref(x) for x in parts if x):
+            raise SystemExit(f"invalid ref range {spec!r}")
+        head = parts[-1] or "HEAD"
+        return git(top, "diff", "--end-of-options", spec,
+                   *path_args).stdout, head, f"ref range {spec}"
+    if not valid_ref(spec):
+        raise SystemExit(f"invalid git ref {spec!r}")
     # single ref: that commit against its first parent
-    return (git(top, "show", "--format=", spec, *path_args).stdout,
+    return (git(top, "show", "--format=", "--end-of-options", spec,
+                *path_args).stdout,
             spec, f"commit {spec} vs parent")
 
 
@@ -193,15 +260,25 @@ def post_image(repo, fd, head_ref):
     """Post-image text of a changed file, or None."""
     if fd.is_deleted:
         return None
-    if head_ref:
+    if head_ref and valid_ref(head_ref):
         top, prefix = repo_prefix(repo)
-        if top is not None:
+        if top is not None and ".." not in Path(fd.path).parts \
+                and not Path(fd.path).is_absolute():
             full = f"{prefix}/{fd.path}" if prefix else fd.path
-            r = git(top, "show", f"{head_ref}:{full}", check=False)
+            r = git(top, "show", "--end-of-options",
+                    f"{head_ref}:{full}", check=False)
             if r.returncode == 0:
                 return r.stdout
-    p = Path(repo) / fd.path
-    return p.read_text(errors="replace") if p.is_file() else None
+    root = Path(repo).resolve()
+    p = (root / fd.path).resolve()
+    if p != root and root not in p.parents:
+        return None  # citation escapes the repo: not read on the host
+    raw = Path(repo) / fd.path
+    if raw.is_symlink() or not p.is_file():
+        return None
+    if p.stat().st_size > scanner.MAX_FILE_BYTES:
+        return None
+    return p.read_text(errors="replace")
 
 
 # ---------- ledger ----------
@@ -271,9 +348,12 @@ def module_namespace(repo, ledger, stem):
     key = (str(repo), stem)
     if key not in _ns_cache:
         names = set(ledger.module_defs.get(stem, ()))
+        root = Path(repo).resolve()
         for rel in ledger.module_files.get(stem, ()):
-            p = Path(repo) / rel
-            if p.is_file():
+            p = (root / rel).resolve()
+            if root not in p.parents or (Path(repo) / rel).is_symlink():
+                continue
+            if p.is_file() and p.stat().st_size <= scanner.MAX_FILE_BYTES:
                 try:
                     names |= bound_names(ast.parse(p.read_text(errors="replace")))
                 except SyntaxError:
@@ -391,6 +471,12 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
             if fd.added:
                 unproven.append(f"{rel}: changed file is not Python source "
                                 f"({len(fd.added)} added lines) — not mechanically checked")
+            continue
+        if any(line.startswith("<untracked ")
+               and line.endswith("not mechanically checked>")
+               for line in fd.added.values()):
+            unproven.append(f"{rel}: untracked file is binary, oversize, "
+                            "or non-regular — not mechanically checked")
             continue
         text = post_image(repo, fd, head_ref)
         if text is None:
@@ -656,6 +742,14 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
                     else:
                         suppressed["attribute_call_unresolved_module"] += 1
 
+    for line in diff_text.splitlines():
+        if line.startswith("# packet-test-untracked: "):
+            rel = line.split(": ", 1)[1]
+            if not any(u.startswith(f"{rel}:") for u in unproven):
+                unproven.append(
+                    f"{rel}: untracked file — read by the claim leg, "
+                    "but the ledger has no history for it; stage or "
+                    "commit it for a holding packet")
     if run_boundary:
         bnd = boundary.analyze(boundary_files)
     else:
@@ -682,7 +776,7 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
         "schema": "belong/proof-bundle/v1",
         "kind": "check",
         "checker_version": VERSION,
-        "root": str(repo),
+        "root": ".",  # repo-relative: bundles are shared, host paths are not
         "diff": desc,
         "inputs": {"diff_spec": spec,
                    "diff_sha256": hashlib.sha256(
@@ -773,6 +867,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     knowledge = None
     if args.knowledge:
+        if Path(args.knowledge).stat().st_size > 64 * 1024 * 1024:
+            print("belong check: knowledge file over 64MB cap",
+                  file=sys.stderr)
+            return 2
         knowledge = json.loads(Path(args.knowledge).read_text())
     if args.packet:
         p = check_packet(args.repo, args.diff, knowledge,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import platform
 import shutil
 import subprocess
@@ -84,7 +85,14 @@ def _config_snapshot(root: str) -> dict[str, str | None]:
     snapshot: dict[str, str | None] = {}
     for name in CONFIG_FILES:
         path = os.path.join(root, name)
-        snapshot[name] = sha256_file(path) if os.path.isfile(path) else None
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            snapshot[name] = None
+            continue
+        # Never follow a config symlink out of the tree.
+        snapshot[name] = (sha256_file(path)
+                          if stat.S_ISREG(mode) else "non-regular")
     return snapshot
 
 
@@ -95,8 +103,13 @@ def _coverage_snapshot(root: str) -> dict | None:
     evidence at all. A file at 0% is a file the verdict never touched.
     """
     path = os.path.join(root, "coverage.xml")
-    if not os.path.isfile(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
         return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        return {"source": "coverage.xml", "files": {},
+                "unparsable": True}
     try:
         import xml.etree.ElementTree as ET
 
@@ -186,8 +199,14 @@ def write_receipt(receipt: dict, path: str) -> None:
         handle.write("\n")
 
 
+MAX_RECEIPT_BYTES = 64 * 1024 * 1024
+
+
 def load_receipt(path: str) -> dict:
     try:
+        if os.path.getsize(path) > MAX_RECEIPT_BYTES:
+            raise ReceiptError(
+                f"receipt {path} over {MAX_RECEIPT_BYTES // (1024*1024)}MB cap")
         with open(path, encoding="utf-8") as handle:
             receipt = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
@@ -202,4 +221,11 @@ def load_receipt(path: str) -> dict:
     for key in ("command", "cwd", "root", "inputs", "config", "tests"):
         if key not in receipt:
             raise ReceiptError(f"receipt {path} is missing key {key!r}")
+    if not isinstance(receipt["command"], list) or not all(
+            isinstance(x, str) for x in receipt["command"]):
+        raise ReceiptError(f"receipt {path} command is not a string list")
+    if not isinstance(receipt["inputs"], dict) or not isinstance(
+            receipt["config"], dict) or not isinstance(
+            receipt["tests"], dict):
+        raise ReceiptError(f"receipt {path} has malformed sections")
     return receipt

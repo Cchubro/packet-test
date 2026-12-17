@@ -39,6 +39,8 @@ import json
 import subprocess
 from pathlib import Path
 
+from ..gitutil import run_git, valid_ref
+
 SCHEMA = "belong/proof-packet/v1"
 VERSION = "0.1.0"
 
@@ -75,9 +77,14 @@ def is_packet(obj):
 # ---------- citation checking ----------
 
 def _git_show(repo, ref, rel):
-    top = subprocess.run(["git", "-C", str(repo), "rev-parse",
-                          "--show-toplevel"], capture_output=True,
-                         text=True, timeout=60)
+    if not valid_ref(ref):
+        return None
+    if Path(rel).is_absolute() or ".." in Path(rel).parts:
+        return None
+    try:
+        top = run_git(repo, "rev-parse", "--show-toplevel", timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if top.returncode != 0:
         return None
     top = Path(top.stdout.strip())
@@ -86,8 +93,11 @@ def _git_show(repo, ref, rel):
     except ValueError:
         prefix = ""
     full = rel if prefix in ("", ".") else f"{prefix}/{rel}"
-    r = subprocess.run(["git", "-C", str(top), "show", f"{ref}:{full}"],
-                       capture_output=True, text=True, timeout=60)
+    try:
+        r = run_git(top, "show", "--end-of-options", f"{ref}:{full}",
+                    timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return r.stdout if r.returncode == 0 else None
 
 
@@ -107,8 +117,17 @@ class LineReader:
             if key[1] == "diff":
                 text = _git_show(self.repo, self.head_ref, rel)
             if text is None:
-                p = self.repo / rel
-                text = p.read_text(errors="replace") if p.is_file() else None
+                # Containment: a citation must never read outside the
+                # repo (../, absolute paths, symlinks out of the tree
+                # are misses, and the host file's contents are never
+                # printed into the report).
+                raw = self.repo / rel
+                p = raw.resolve()
+                inside = p == self.repo or self.repo in p.parents
+                text = (p.read_text(errors="replace")
+                        if inside and not raw.is_symlink()
+                        and p.is_file()
+                        and p.stat().st_size <= 2_000_000 else None)
             self.cache[key] = text.splitlines() if text is not None else []
         return self.cache[key]
 
@@ -119,8 +138,9 @@ class LineReader:
         line = lines[e["line"] - 1]
         expect = e.get("expect", "")
         if expect and expect not in line:
-            return (f"{e['file']}:{e['line']} expect {expect!r} "
-                    f"actual {line.strip()[:120]!r}")
+            # Never echo the actual line: the citation may point at a
+            # file the packet author had no right to disclose.
+            return f"{e['file']}:{e['line']} expect {expect!r} not on cited line"
         return None
 
 
@@ -137,6 +157,9 @@ def collect_citations(bundle):
         evs.append(s["evidence"])
     seen, out = set(), []
     for e in evs:
+        if not isinstance(e, dict) or not isinstance(e.get("file"), str) \
+                or not isinstance(e.get("line"), int):
+            continue
         key = (e["file"], e["line"], e.get("expect", ""), e.get("role", ""))
         if key not in seen:
             seen.add(key)
@@ -264,6 +287,10 @@ def _rerun(packet, repo):
 def verify_packet(packet, repo, rerun=True):
     """Returns (ok, report_lines)."""
     lines, ok = [], True
+    if not isinstance(packet, dict) or not isinstance(
+            packet.get("bundle"), dict) or not isinstance(
+            packet.get("inputs"), dict):
+        return False, ["FAIL malformed packet: missing bundle/inputs"]
     bundle = packet["bundle"]
     if digest_of(packet["inputs"], bundle) != packet.get("digest"):
         lines.append("FAIL digest: packet contents were edited after "
@@ -317,6 +344,10 @@ def verify_packet(packet, repo, rerun=True):
                 + (f", proven={proven}" if proven is not None else "")
                 + f", suppressed="
                   f"{(bundle.get('suppressed') or {}).get('count')})")
+    if not rerun:
+        lines.append("WEAKENED: claim re-run skipped (--no-rerun); "
+                     "this is not packet proof")
+        ok = False
     lines.append("PACKET HOLDS" if ok else "PACKET FAILS")
     return ok, lines
 

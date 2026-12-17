@@ -35,6 +35,13 @@ _FRAGMENTS = [
     ("daily", "-log"),
     ("cap", "-blocked"),
     ("fix-post", "-owed"),
+    # Identity: real name / account handle / AI-operation wording.
+    ("luc", "as"),
+    ("van", "ce"),
+    ("ai-", "operated"),
+    ("operated by", " ai"),
+    ("ai ", "operates this"),
+    ("run by", " an ai"),
 ]
 PATTERNS = [re.compile(re.escape(a + b), re.IGNORECASE) for a, b in _FRAGMENTS]
 SELF = os.path.basename(__file__)

@@ -218,8 +218,10 @@ class TestNeverRan(EndToEndBase):
         )
         result = self.verify(extra=["--no-replay"])
         report = verify_json(result)
-        self.assertEqual(report["verdict"], "HOLDS")
+        # No lie, but a weakened check does not hold.
+        self.assertEqual(report["verdict"], "UNCHECKABLE")
         self.assertEqual(report["lies"], [])
+        self.assertNotEqual(result.returncode, 0)
 
 
 class TestNotReproducible(EndToEndBase):
@@ -246,9 +248,11 @@ class TestUncheckable(EndToEndBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = self.verify(extra=["--no-replay"])
         report = verify_json(result)
-        self.assertEqual(report["verdict"], "HOLDS")
+        # Uncheckable is named, never silently passed as HOLDS.
+        self.assertEqual(report["verdict"], "UNCHECKABLE")
         self.assertEqual(report["lies"], [])
         self.assertTrue(report["uncheckable"])
+        self.assertNotEqual(result.returncode, 0)
         self.assertTrue(
             any("no known test runner" in item["detail"] for item in report["uncheckable"])
         )

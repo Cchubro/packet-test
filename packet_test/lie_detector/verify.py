@@ -72,6 +72,7 @@ def verify_receipt(
                     "stdout": proc.stdout,
                     "stderr": proc.stderr,
                     "stdout_sha256": sha256_text(proc.stdout),
+                    "stderr_sha256": sha256_text(proc.stderr),
                     # Same combined-stream rule as the receipt: unittest
                     # reports on stderr, pytest on stdout.
                     "tests": parse_test_output(
@@ -102,7 +103,10 @@ def verify_receipt(
         lies.extend(kind_lies)
         uncheckable.extend(kind_uncheckable)
 
-    verdict = "LIES FOUND" if lies else "HOLDS"
+    # Uncheckable is not a pass: a verdict that could not be fully
+    # checked does not hold, it is named UNCHECKABLE.
+    verdict = ("LIES FOUND" if lies
+               else "UNCHECKABLE" if uncheckable else "HOLDS")
     return {
         # Echo the receipt path as given, so the report a reader sees is
         # the report they can reproduce.
@@ -114,4 +118,5 @@ def verify_receipt(
         "replayed": replayed,
         "lies": lies,
         "uncheckable": uncheckable,
+        "weakened": (not replay) or wanted != list(KINDS),
     }

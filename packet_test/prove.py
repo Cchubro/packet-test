@@ -2,27 +2,45 @@
 
   claim    -- belong checks the diff against the project's own ledger
               (does this code belong here?), boundary probes included,
-              executed inside the sandbox, never on the host.
+              executed inside the sandbox, never on the host. Untracked
+              files are part of a WORKTREE diff.
   behavior -- the test command runs inside a bubblewrap sandbox on a
               throwaway copy of the repo: no network, no home, caps on
               time/CPU/memory/disk/processes, fail-closed preflight.
+              The copy excludes exactly what the receipt does not hash
+              (.git, caches, build output, .env credential files), so
+              nothing unhashed can run and no credential enters the box.
   result   -- lie-detector seals the sandbox run into a receipt, then
               the same command replays in a second fresh sandbox and
               five detectors judge whether the green check lied.
 
 ``prove`` seals all three legs under one sha256 digest. ``verify``
-re-derives them: digest recomputed, claim packet re-run from its
-embedded inputs, command replayed in a fresh sandbox, detectors
-re-judged against the sealed receipt. A digest proves the packet was
-not edited after sealing; it does not prove who sealed it -- there is
-no identity layer here, by design.
+re-derives them: digest recomputed, command/caps/diff-spec printed
+for the reviewer (and bindable with --expect-command), claim packet
+re-run from its embedded inputs, command replayed in a fresh sandbox
+under caps clamped to the prove defaults unless the reviewer opts in
+to the packet's caps, detectors re-judged against the sealed receipt.
+
+A packet holds only when every leg fully checked: no claim flags, no
+must-confirm points, sandbox exit 0, no lies, and nothing uncheckable.
+Anything weaker -- must-confirm, uncheckable, --no-boundary,
+--no-replay, --no-rerun -- is named and does not hold.
+
+A digest proves the packet was not edited after sealing; it does not
+prove who sealed it, and anyone can seal a packet for any command --
+there is no identity layer here, by design. What verify establishes
+is that this packet, this command, and this repo agree; whether the
+command is the project's real test suite is the reviewer's call,
+which is why verify prints it and --expect-command binds it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,13 +50,21 @@ from pathlib import Path
 
 from . import __version__
 from .belong import checker, packet as belong_packet
+from .gitutil import run_git
 from .lie_detector.detectors import DETECTORS, KINDS, CheckContext
-from .lie_detector.hashing import sha256_text, snapshot_tree
+from .lie_detector.hashing import (
+    EXCLUDED_DIRS, is_excluded, sha256_text, snapshot_tree)
 from .lie_detector.parse import parse_test_output
 from .lie_detector.receipt import _utcnow, build_receipt
 
 SCHEMA = "packet-test/proof-packet/v1"
-COPY_EXCLUDES = {"__pycache__", ".pytest_cache", ".mypy_cache"}
+# The sandbox copy and the receipt snapshot exclude the same things:
+# what is not hashed does not run, and what runs is hashed.
+COPY_EXCLUDES = set(EXCLUDED_DIRS)
+MAX_PACKET_BYTES = 64 * 1024 * 1024
+# Verify-side cap defaults: a packet may not raise the reviewer's
+# resource budget past these without explicit opt-in.
+VERIFY_CAP_DEFAULTS = {"timeout": 120, "cpu": 60, "mem": 2048, "disk": 256}
 
 
 class ProveRefused(Exception):
@@ -57,31 +83,67 @@ def _digest(packet: dict) -> str:
 
 def _git(repo: str, *args: str) -> str | None:
     try:
-        r = subprocess.run(["git", "-C", repo, *args],
-                           capture_output=True, text=True, timeout=30)
-    except OSError:
+        r = run_git(repo, *args, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _copy_repo(repo: str, dest: str, disk_mb: int) -> int:
-    """Copy the working tree (symlinks preserved, never followed out of
-    the tree) into the sandbox work dir. Returns bytes copied."""
-    def ignore(_dir, names):
-        return [n for n in names if n in COPY_EXCLUDES]
-    shutil.copytree(repo, dest, symlinks=True, ignore=ignore)
+def _copy_plan(repo: str, disk_mb: int):
+    """Walk the tree once, before copying: total bytes of what would
+    be copied, refusing over-cap trees before a byte is written.
+    Returns (total_bytes, [(src, rel, is_symlink)])."""
     total = 0
-    for dirpath, _dirs, files in os.walk(dest):
-        for name in files:
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        keep = []
+        for d in dirnames:
+            if d in COPY_EXCLUDES:
+                continue
+            full = os.path.join(dirpath, d)
+            if os.path.islink(full):
+                rel = os.path.relpath(full, repo)
+                entries.append((full, rel, True))
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if is_excluded(full, repo):
+                continue
             try:
-                total += os.lstat(os.path.join(dirpath, name)).st_size
+                st = os.lstat(full)
             except OSError:
-                pass
+                continue
+            rel = os.path.relpath(full, repo)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append((full, rel, True))
+            elif stat.S_ISREG(st.st_mode):
+                total += st.st_size
+                entries.append((full, rel, False))
+            # Non-regular files are not copied (a FIFO copy would
+            # hang); the snapshot records them and they block holds.
     if total > disk_mb * 1024 * 1024:
         raise ProveRefused(
             f"repo copy is {total // (1024 * 1024)}MB, over the "
             f"--disk {disk_mb}MB sandbox cap; raise --disk or shrink "
-            "the tree (nothing was run)")
+            "the tree (nothing was run, nothing was copied)")
+    return total, entries
+
+
+def _copy_repo(repo: str, dest: str, disk_mb: int) -> int:
+    """Copy exactly the hashed tree into the sandbox work dir:
+    regular files and symlinks (preserved, never followed), minus
+    every excluded dir/file. Size is checked before copying."""
+    total, entries = _copy_plan(repo, disk_mb)
+    os.makedirs(dest)
+    for src, rel, is_link in entries:
+        dst = os.path.join(dest, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if is_link:
+            os.symlink(os.readlink(src), dst)
+        else:
+            shutil.copy2(src, dst)
     return total
 
 
@@ -118,7 +180,7 @@ def _sandbox_run(repo: str, command: list[str], caps: dict) -> dict:
         # "differ" on a random tmp path. Strip them, keep the rest.
         stderr = "\n".join(
             line for line in r.stderr.splitlines()
-            if not line.startswith("sandbox-run:")) 
+            if not line.startswith("sandbox-run:"))
         if stderr:
             stderr += "\n"
         return {
@@ -135,11 +197,12 @@ def _sandbox_run(repo: str, command: list[str], caps: dict) -> dict:
 def _judge(receipt: dict, repo: str, replayed: dict | None,
            replay_error: str | None, replay_requested: bool) -> dict:
     """Run the five lie detectors against a sealed receipt."""
+    current = snapshot_tree(repo) if os.path.isdir(repo) else None
     ctx = CheckContext(
         receipt=receipt,
         root=repo,
         cwd=repo,
-        current=snapshot_tree(repo) if os.path.isdir(repo) else None,
+        current=current,
         replayed=replayed,
         replay_error=replay_error,
         replay_requested=replay_requested,
@@ -149,11 +212,17 @@ def _judge(receipt: dict, repo: str, replayed: dict | None,
         found, unknown = DETECTORS[kind](ctx)
         lies.extend(found)
         uncheckable.extend(unknown)
-    return {
-        "verdict": "LIES FOUND" if lies else "HOLDS",
-        "lies": lies,
-        "uncheckable": uncheckable,
-    }
+    # Files the snapshot could not hash (FIFO/device/unreadable) were
+    # not copied into the sandbox and cannot be vouched for.
+    for rel, marker in sorted((current or {}).items()):
+        if marker in ("non-regular", "unreadable"):
+            uncheckable.append({
+                "kind": "uncovered-file",
+                "detail": f"file {rel} is {marker} -- not hashed, not "
+                          "copied into the sandbox, not vouched for."})
+    verdict = ("LIES FOUND" if lies
+               else "UNCHECKABLE" if uncheckable else "HOLDS")
+    return {"verdict": verdict, "lies": lies, "uncheckable": uncheckable}
 
 
 def _replayed(run: dict) -> dict:
@@ -164,6 +233,7 @@ def _replayed(run: dict) -> dict:
         "stdout": run["stdout"],
         "stderr": run["stderr"],
         "stdout_sha256": sha256_text(run["stdout"]),
+        "stderr_sha256": sha256_text(run["stderr"]),
         "tests": parse_test_output(combined),
     }
 
@@ -178,11 +248,17 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         raise ProveRefused(f"repo {repo} does not exist")
     if not command:
         raise ProveRefused("no command given after --")
+    # Size gate before any leg runs: an over-cap tree refuses cleanly
+    # instead of filling /tmp first.
+    _copy_plan(repo, caps["disk"])
 
     # Leg 1: claim. belong checks the diff against the ledger; its
     # boundary probes execute inside the sandbox (see belong.boundary).
-    claim_packet = checker.check_packet(
-        repo, diff, run_boundary=run_boundary)
+    try:
+        claim_packet = checker.check_packet(
+            repo, diff, run_boundary=run_boundary)
+    except SystemExit as exc:
+        raise ProveRefused(f"claim leg could not run: {exc}") from exc
     bundle = claim_packet["bundle"]
 
     # Leg 2: behavior. The command runs in the sandbox, twice, each
@@ -196,7 +272,10 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         ended_at=run_a["ended_at"], env_names=(), receipt_path=out)
     # The sandbox environment is cleared by construction; record that
     # plainly instead of the host variables build_receipt would name.
+    # Paths are repo-relative: a shared packet must not leak host paths.
     receipt["env"] = {}
+    receipt["cwd"] = "."
+    receipt["root"] = "."
     receipt["sandbox"] = {
         "runner": "bubblewrap (packet_test.sandbox)",
         "network": "off", "home": "absent", "preflight": "SANDBOX-OK",
@@ -209,7 +288,10 @@ def prove(repo: str, diff: str, command: list[str], out: str,
     report = _judge(receipt, repo, _replayed(run_b), None, True)
 
     flags = len(bundle.get("claims", []))
-    holds = (flags == 0 and run_a["exit_code"] == 0
+    must_confirm = bundle.get("must_confirm_total") or 0
+    weakened = not run_boundary
+    holds = (flags == 0 and must_confirm == 0 and not weakened
+             and run_a["exit_code"] == 0
              and report["verdict"] == "HOLDS")
     packet = {
         "schema": SCHEMA,
@@ -236,24 +318,31 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         "verdict": {
             "holds": holds,
             "claim_flags": flags,
-            "must_confirm": bundle.get("must_confirm_total"),
+            "must_confirm": must_confirm,
             "sandbox_exit_code": run_a["exit_code"],
             "lie_verdict": report["verdict"],
             "lies": len(report["lies"]),
             "uncheckable": len(report["uncheckable"]),
+            "weakened": weakened,
         },
         "verify": "packet-test verify <this-file> --repo <repo-path> "
                   "(digest + claim re-run + sandbox replay + detectors; "
                   "exit 0 = packet holds)",
         "limits": "digest proves the packet was not edited after "
-                  "sealing, not who sealed it; sandbox is bubblewrap "
-                  "(shared kernel, Linux only), not a microVM",
+                  "sealing, not who sealed it, and anyone can seal a "
+                  "packet for any command -- verify prints the command "
+                  "and --expect-command binds it; sandbox is bubblewrap "
+                  "(shared kernel, Linux only), not a microVM; the "
+                  "packet embeds the full diff and command output, so "
+                  "sharing it shares that code",
     }
     packet["digest"] = _digest(packet)
     Path(out).write_text(json.dumps(packet, indent=1, ensure_ascii=False))
     lines = [
-        f"claim: {flags} flag(s), "
-        f"must-confirm {bundle.get('must_confirm_total')}, "
+        f"command: {shlex.join(command)}",
+        f"diff: {diff}  caps: timeout={caps['timeout']}s "
+        f"cpu={caps['cpu']}s mem={caps['mem']}MB disk={caps['disk']}MB",
+        f"claim: {flags} flag(s), must-confirm {must_confirm}, "
         f"risk {(bundle.get('risk') or {}).get('score')}",
         f"behavior: sandbox exit {run_a['exit_code']} "
         f"({run_a['duration_s']}s), replay exit {run_b['exit_code']} "
@@ -262,28 +351,113 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         f"({len(report['lies'])} lie(s), "
         f"{len(report['uncheckable'])} uncheckable)",
     ]
+    for item in bundle.get("must_confirm", []):
+        lines.append(f"  MUST-CONFIRM {item}")
     for lie in report["lies"]:
         lines.append(f"  LIE [{lie.get('kind')}] {lie.get('detail')}")
+    for item in report["uncheckable"]:
+        lines.append(f"  UNCHECKABLE [{item.get('kind')}] "
+                     f"{item.get('detail')}")
+    if weakened:
+        lines.append("WEAKENED: boundary probes skipped "
+                     "(--no-boundary); packet cannot hold")
     lines.append(f"packet written: {out} "
                  f"(digest {packet['digest'][:16]}…)")
     lines.append("PACKET HOLDS" if holds else "PACKET DOES NOT HOLD")
     return packet, lines
 
 
+def _packet_problems(packet) -> list[str]:
+    """Schema validation: a malformed packet is unreadable (exit 2),
+    never a traceback."""
+    if not isinstance(packet, dict):
+        return ["packet is not a JSON object"]
+    problems = []
+    if packet.get("schema") != SCHEMA:
+        problems.append(f"not a {SCHEMA} packet")
+    if not isinstance(packet.get("command"), list) or not packet["command"] \
+            or not all(isinstance(x, str) for x in packet["command"]):
+        problems.append("command is not a non-empty string list")
+    caps = packet.get("caps")
+    if not isinstance(caps, dict) or not all(
+            isinstance(caps.get(k), int) and caps[k] > 0
+            for k in VERIFY_CAP_DEFAULTS):
+        problems.append("caps missing or not positive integers")
+    legs = packet.get("legs")
+    if not isinstance(legs, dict):
+        problems.append("legs missing")
+    else:
+        if not isinstance(legs.get("claim"), dict):
+            problems.append("legs.claim missing")
+        result = legs.get("result")
+        if not isinstance(result, dict) or not isinstance(
+                result.get("receipt"), dict):
+            problems.append("legs.result.receipt missing")
+        else:
+            receipt = result["receipt"]
+            for key in ("command", "inputs", "config", "tests",
+                        "exit_code"):
+                if key not in receipt:
+                    problems.append(f"receipt missing {key}")
+    if not isinstance(packet.get("verdict"), dict) or \
+            "holds" not in packet.get("verdict", {}):
+        problems.append("verdict.holds missing")
+    if not isinstance(packet.get("digest"), str):
+        problems.append("digest missing")
+    return problems
+
+
 def verify(packet_path: str, repo: str, replay: bool = True,
-           rerun_claim: bool = True) -> tuple[bool, list[str]]:
-    """Re-derive a sealed packet against repo. Returns (ok, lines)."""
+           rerun_claim: bool = True,
+           expect_command: list[str] | None = None,
+           allow_packet_caps: bool = False) -> tuple[bool, list[str]]:
+    """Re-derive a sealed packet against repo. Returns (ok, lines).
+    Raises ProveRefused for an unreadable/malformed packet (exit 2)."""
     repo = os.path.abspath(repo)
     try:
+        if os.path.getsize(packet_path) > MAX_PACKET_BYTES:
+            raise ProveRefused(
+                f"unreadable packet: over "
+                f"{MAX_PACKET_BYTES // (1024 * 1024)}MB cap")
         packet = json.loads(Path(packet_path).read_text())
+    except ProveRefused:
+        raise
     except (OSError, json.JSONDecodeError) as exc:
-        return False, [f"FAIL unreadable packet: {exc}"]
-    if not isinstance(packet, dict) or packet.get("schema") != SCHEMA:
-        return False, [f"FAIL not a {SCHEMA} packet"]
+        raise ProveRefused(f"unreadable packet: {exc}") from exc
+    problems = _packet_problems(packet)
+    if problems:
+        raise ProveRefused("unreadable packet: " + "; ".join(problems))
     lines, ok = [], True
     if _digest(packet) != packet.get("digest"):
         return False, ["FAIL digest: packet was edited after sealing"]
     lines.append(f"digest ok {packet['digest'][:16]}… (unedited)")
+    # The reviewer sees exactly what this packet claims ran, under
+    # what budget, against what diff -- before any re-run.
+    diff_spec = (packet.get("repo") or {}).get("diff_spec")
+    lines.append(f"command: {shlex.join(packet['command'])}")
+    lines.append(f"diff: {diff_spec}  packet caps: "
+                 f"timeout={packet['caps']['timeout']}s "
+                 f"cpu={packet['caps']['cpu']}s "
+                 f"mem={packet['caps']['mem']}MB "
+                 f"disk={packet['caps']['disk']}MB")
+    if expect_command is not None:
+        if list(expect_command) != packet["command"]:
+            lines.append(
+                f"FAIL expect-command: packet ran "
+                f"{shlex.join(packet['command'])!r}, expected "
+                f"{shlex.join(expect_command)!r}")
+            lines.append("PACKET FAILS")
+            return False, lines
+        lines.append("expect-command ok (command bound by reviewer)")
+    caps = dict(packet["caps"])
+    if not allow_packet_caps:
+        clamped = {k: min(caps[k], VERIFY_CAP_DEFAULTS[k])
+                   for k in VERIFY_CAP_DEFAULTS}
+        if clamped != caps:
+            lines.append(
+                f"caps clamped to verify defaults {clamped} "
+                "(--allow-packet-caps to use the packet's budget)")
+            caps = clamped
 
     claim_ok, claim_lines = belong_packet.verify_packet(
         packet["legs"]["claim"], repo, rerun=rerun_claim)
@@ -295,10 +469,12 @@ def verify(packet_path: str, repo: str, replay: bool = True,
     replayed, replay_error = None, None
     if replay:
         try:
-            run = _sandbox_run(repo, packet["command"], packet["caps"])
+            run = _sandbox_run(repo, packet["command"], caps)
             replayed = _replayed(run)
             lines.append(f"behavior: sandbox replay exit "
                          f"{run['exit_code']} ({run['duration_s']}s)")
+            if run["exit_code"] != 0:
+                ok = False
         except ProveRefused as exc:
             replay_error = str(exc)
             lines.append(f"behavior: FAIL {exc}")
@@ -313,10 +489,17 @@ def verify(packet_path: str, repo: str, replay: bool = True,
                      f"{item.get('detail')}")
     ok = ok and report["verdict"] == "HOLDS" and replay_error is None
     # The sealed verdict is part of what verify re-derives: a packet
-    # that sealed a failing loop cannot verify as holding.
+    # that sealed a failing or weakened loop cannot verify as holding.
     if not packet["verdict"]["holds"]:
         lines.append("sealed verdict: packet did not hold when sealed "
                      f"({packet['verdict']})")
+        ok = False
+    if not replay or not rerun_claim:
+        skipped = [name for name, ran in
+                   (("--no-replay", replay), ("--no-rerun", rerun_claim))
+                   if not ran]
+        lines.append(f"WEAKENED: {' '.join(skipped)} skipped a leg; "
+                     "this is not packet proof")
         ok = False
     lines.append("PACKET HOLDS" if ok else "PACKET FAILS")
     return ok, lines

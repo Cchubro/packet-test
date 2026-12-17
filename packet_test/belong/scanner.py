@@ -37,6 +37,8 @@ import sys
 import time
 from pathlib import Path
 
+from ..gitutil import run_git
+
 VERSION = "0.3.0"
 SKIP_DIRS = {
     ".git", "__pycache__", "node_modules", "target", "dist", "build",
@@ -78,13 +80,23 @@ def walk_repo(root):
         for d in sorted(dirnames):
             if d in SKIP_DIRS:
                 continue
+            if (dp / d).is_symlink():
+                continue  # never follow a link out of the tree
             if (dp / d / ".git").exists():
                 excluded.append(str(rel / d) if str(rel) != "." else d)
                 continue
             keep.append(d)
         dirnames[:] = keep
         for f in sorted(filenames):
-            files.append(dp / f)
+            p = dp / f
+            # Only regular files are read; a symlink, FIFO, or device
+            # is inventoried by the snapshot layer, never opened here.
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+            except OSError:
+                continue
+            files.append(p)
     return files, excluded
 
 
@@ -98,10 +110,11 @@ class PyFile:
         self.tree = None
         self.parse_error = None
         try:
-            raw = path.read_bytes()
-            if len(raw) > MAX_FILE_BYTES:
-                self.parse_error = f"skipped: {len(raw)} bytes > cap"
+            size = path.lstat().st_size
+            if size > MAX_FILE_BYTES:
+                self.parse_error = f"skipped: {size} bytes > cap"
                 return
+            raw = path.read_bytes()
             text = raw.decode("utf-8", errors="replace")
             self.lines = text.splitlines()
             self.tree = ast.parse(text)
@@ -244,8 +257,7 @@ def naming_convention(label, names_with_ev, pattern, pattern_name):
 def git_history(root):
     def run(*args):
         try:
-            r = subprocess.run(["git", "-C", str(root), *args],
-                               capture_output=True, text=True, timeout=30)
+            r = run_git(root, *args, timeout=30)
             return r.stdout.strip() if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -262,7 +274,7 @@ def git_history(root):
     decisions = [c for c in commits if DECISION_WORDS.search(c["subject"])]
     snapshots = [c for c in commits if re.search(r"snapshot|checkpoint|backup", c["subject"], re.I)]
     return {
-        "is_git": True, "toplevel": top, "commits_scanned": len(commits),
+        "is_git": True, "commits_scanned": len(commits),
         "snapshot_commits": len(snapshots),
         "decision_commits": decisions[:20],
         "note": ("decision commits are keyword-matched subjects, not verified "
@@ -277,8 +289,7 @@ def git_file_ledger(root):
     recorded decisions."""
     def run(*args):
         try:
-            r = subprocess.run(["git", "-C", str(root), *args],
-                               capture_output=True, text=True, timeout=60)
+            r = run_git(root, *args, timeout=60)
             return r.stdout if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -614,7 +625,7 @@ def scan(root):
         "schema": "belong/proof-bundle/v1",
         "kind": "scan",
         "scanner_version": VERSION,
-        "root": str(root),
+        "root": ".",  # repo-relative: bundles are shared, host paths are not
         "claims": claims,
         "suppressed": {"count": sum(suppressed.values()),
                        "by_gate": dict(suppressed),
@@ -682,6 +693,9 @@ def render_md(k):
 
 
 def cmd_exists(knowledge_path, names):
+    if Path(knowledge_path).stat().st_size > 64 * 1024 * 1024:
+        print("belong exists: knowledge file over 64MB cap")
+        return 2
     k = json.loads(Path(knowledge_path).read_text())
     index = collections.defaultdict(list)
     for s in k["index"]["symbols"]:
@@ -730,8 +744,13 @@ def cmd_verify(knowledge_path, repo, sample):
     cache = {}
     for e in evs:
         if e["file"] not in cache:
-            p = root / e["file"]
-            cache[e["file"]] = p.read_text(errors="replace").splitlines() if p.exists() else []
+            p = (root / e["file"]).resolve()
+            inside = p == root or root in p.parents
+            cache[e["file"]] = (p.read_text(errors="replace").splitlines()
+                                if inside and p.is_file()
+                                and not (root / e["file"]).is_symlink()
+                                and p.stat().st_size <= MAX_FILE_BYTES
+                                else [])
         lines = cache[e["file"]]
         line = lines[e["line"] - 1] if 1 <= e["line"] <= len(lines) else ""
         if e["expect"] in line:
@@ -814,7 +833,19 @@ def main(argv=None):
     if args.cmd == "exists":
         return cmd_exists(args.knowledge, args.symbols)
     if args.cmd == "verify":
-        obj = json.loads(Path(args.knowledge).read_text())
+        try:
+            if Path(args.knowledge).stat().st_size > 64 * 1024 * 1024:
+                print("belong verify: input over 64MB cap", file=sys.stderr)
+                return 2
+            obj = json.loads(Path(args.knowledge).read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"belong verify: unreadable input: {exc}",
+                  file=sys.stderr)
+            return 2
+        if not isinstance(obj, dict):
+            print("belong verify: unreadable input: not a JSON object",
+                  file=sys.stderr)
+            return 2
         from . import packet
         if packet.is_packet(obj):
             ok, lines = packet.verify_packet(

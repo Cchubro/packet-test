@@ -666,7 +666,10 @@ def _run_probes(source, fn_name, calls):
         os.path.abspath(__file__))))
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
            "PYTHONPATH": pkg_parent}
-    budget = int(15 + len(calls) * (PROBE_TIMEOUT_S + 0.5))
+    # Clamp to the sandbox cap ceilings (timeout 480 / cpu 240): a
+    # budget above the ceiling is refused by the runner and every
+    # probe would land cannot_run instead of running.
+    budget = min(240, int(15 + len(calls) * (PROBE_TIMEOUT_S + 0.5)))
     try:
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "_probe_runner.py"), "w") as f:

@@ -6,8 +6,10 @@ the wrapped command's exit code, so CI semantics do not change -- green
 stays green, red stays red; the receipt is the evidence either way.
 
 ``verify`` replays the run from the receipt and prints one lie report.
-Exit code 0 means the green check holds; 1 means lies were found;
-2 means the receipt is unreadable or the run could not be checked.
+Exit code 0 means the green check holds with every detector checked;
+1 means lies were found, something was uncheckable, or the check was
+weakened (--no-replay / --kind subset); 2 means the receipt is
+unreadable.
 
 ``taxonomy`` prints the five named ways a green check can lie, each
 with the detector that catches it.
@@ -149,7 +151,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"lie-detector verify: {exc}", file=sys.stderr)
         return 2
     print(render_json(report) if args.json else render_text(report), end="")
-    return 0 if report["verdict"] == "HOLDS" else 1
+    if report["verdict"] == "HOLDS" and not report.get("weakened"):
+        return 0
+    return 1
 
 
 def _cmd_taxonomy(args: argparse.Namespace) -> int:

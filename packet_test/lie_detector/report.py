@@ -39,6 +39,9 @@ def render_text(report: dict) -> str:
             f"{replayed['tests'].get('ran') if replayed['tests'].get('ran') is not None else '?'} tests"
         )
     lines.append("")
+    if report.get("weakened"):
+        lines.append("WEAKENED: not every detector ran with replay; "
+                     "this is not a full verification.")
     if report["verdict"] == "HOLDS":
         lines.append(
             "nothing differs -- the green check holds, this time."

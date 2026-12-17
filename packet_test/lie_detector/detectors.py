@@ -11,7 +11,7 @@ Every detector takes a :class:`CheckContext` and returns
 ``(lies, uncheckable)`` -- lists of ``{"kind", "detail"}`` dicts.
 A detector never raises for a missing input: what it cannot check
 it reports as uncheckable, with the reason. What it was not asked
-to check (replay skipped, root gone) it leaves alone.
+to check (replay skipped) it reports as uncheckable, never a pass.
 """
 
 from __future__ import annotations
@@ -392,14 +392,23 @@ def detect_not_reproducible(ctx: CheckContext) -> tuple[list[dict], list[dict]]:
     is compared with the record: exit code, test count, and output
     (after ignoring timing lines). Any difference means the verdict
     cannot be re-derived -- it is a rumor, not a result. When no
-    replay was requested there is nothing to compare, so the detector
-    stays silent; when the replay itself could not run, that is
+    replay was requested there is nothing to compare, so that is
+    uncheckable, never a silent pass; when the replay itself could not run, that is
     uncheckable, never a pass.
     """
     receipt = ctx.receipt
     lies: list[dict] = []
     uncheckable: list[dict] = []
     if not ctx.replay_requested:
+        uncheckable.append(
+            {
+                "kind": LIE_NOT_REPRODUCIBLE,
+                "detail": (
+                    "replay was not requested (--no-replay) -- "
+                    "reproducibility was not checked."
+                ),
+            }
+        )
         return lies, uncheckable
     if ctx.replay_error is not None:
         uncheckable.append(

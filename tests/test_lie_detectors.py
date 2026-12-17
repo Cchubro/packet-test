@@ -329,13 +329,16 @@ class TestDetectNotReproducible(unittest.TestCase):
         self.assertEqual(lies, [])
         self.assertEqual(uncheckable, [])
 
-    def test_skipped_replay_is_silent(self):
+    def test_skipped_replay_is_uncheckable(self):
+        # A skipped replay is not a pass: reproducibility was not
+        # checked, and the report must say so.
         receipt = base_receipt()
         lies, uncheckable = detect_not_reproducible(
             make_ctx(receipt, replayed=None, replay_requested=False)
         )
         self.assertEqual(lies, [])
-        self.assertEqual(uncheckable, [])
+        self.assertEqual(len(uncheckable), 1)
+        self.assertIn("not requested", uncheckable[0]["detail"])
 
     def test_failed_replay_is_uncheckable(self):
         receipt = base_receipt()
