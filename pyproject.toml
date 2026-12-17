@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "packet-test"
+version = "0.1.0"
+description = "Run it in the box, check the claim, verify the result: one command seals a proof packet a reviewer re-runs instead of trusting."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Cc" }]
+keywords = ["ai-agents", "code-verification", "sandbox", "proof-packet", "bubblewrap"]
+
+[project.scripts]
+packet-test = "packet_test.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Cchubro/packet-test"
+
+[tool.setuptools.packages.find]
+include = ["packet_test*"]

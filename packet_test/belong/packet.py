@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Proof packet — the bundle a reviewer re-runs, not a report they trust.
+
+A check/scan bundle on its own is flags + evidence: the reviewer still
+has to trust that the tool ran on the diff it claims, against the
+ledger it claims, and that nobody edited the verdicts afterwards.
+A proof packet closes that gap. It wraps one proof bundle
+(claim -> evidence -> verdict) together with the exact inputs that
+produced it — for a check: the diff text itself, its sha256, the
+head ref, and the ledger (knowledge) the diff was checked against —
+and seals the whole thing with a sha256 digest over the canonical
+JSON. `belong verify packet.json <repo>` then re-derives everything
+that can be re-derived without trusting the packet:
+
+1. digest: recomputed over inputs + bundle; any edit breaks it.
+2. citations: EVERY evidence citation (not a sample) is opened
+   firsthand in the repo; the expected token must be on the cited
+   line. Diff-role evidence is read at the packet's head ref when
+   one is recorded, ledger-role evidence in the current tree.
+3. consistency: counts, suppressed totals, boundary sums, the risk
+   score, and the summary line are recomputed from the bundle's own
+   claims; a verdict edited without its arithmetic fails here even
+   if the digest was recomputed by the editor.
+4. re-run: the check (or scan) is executed again from the packet's
+   embedded inputs against the repo, and the reproduced verdicts —
+   flag set, proven/unproven counts, suppressed gates — must match
+   the packet's. This is the step that makes the packet proof
+   rather than a claim about proof: the reviewer verifies by
+   re-running, the way a node verifies a block instead of trusting
+   the miner.
+
+Silence packets verify the same way: "nothing proven wrong, N claims
+proven" reproduces or it does not.
+
+Stdlib only. Read-only on the repo.
+"""
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+SCHEMA = "belong/proof-packet/v1"
+VERSION = "0.1.0"
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def digest_of(inputs, bundle):
+    return hashlib.sha256(canonical(
+        {"schema": SCHEMA, "inputs": inputs, "bundle": bundle})).hexdigest()
+
+
+def build_packet(bundle, inputs):
+    """Seal a proof bundle + its exact inputs into a proof packet."""
+    return {
+        "schema": SCHEMA,
+        "packet_version": VERSION,
+        "kind": bundle.get("kind"),
+        "inputs": inputs,
+        "bundle": bundle,
+        "digest": digest_of(inputs, bundle),
+        "verify": "packet-test belong verify <this-file> <repo-path>  "
+                  "(digest + every citation + consistency + re-run "
+                  "from the embedded inputs; exit 0 = packet holds)",
+    }
+
+
+def is_packet(obj):
+    return isinstance(obj, dict) and obj.get("schema") == SCHEMA
+
+
+# ---------- citation checking ----------
+
+def _git_show(repo, ref, rel):
+    top = subprocess.run(["git", "-C", str(repo), "rev-parse",
+                          "--show-toplevel"], capture_output=True,
+                         text=True, timeout=60)
+    if top.returncode != 0:
+        return None
+    top = Path(top.stdout.strip())
+    try:
+        prefix = str(Path(repo).resolve().relative_to(top.resolve()))
+    except ValueError:
+        prefix = ""
+    full = rel if prefix in ("", ".") else f"{prefix}/{rel}"
+    r = subprocess.run(["git", "-C", str(top), "show", f"{ref}:{full}"],
+                       capture_output=True, text=True, timeout=60)
+    return r.stdout if r.returncode == 0 else None
+
+
+class LineReader:
+    """Reads cited lines: diff-role at head_ref (the post-image the
+    check saw), everything else in the current tree (the ledger)."""
+
+    def __init__(self, repo, head_ref=None):
+        self.repo = Path(repo).expanduser().resolve()
+        self.head_ref = head_ref
+        self.cache = {}
+
+    def lines(self, rel, role):
+        key = (rel, role if role == "diff" and self.head_ref else "tree")
+        if key not in self.cache:
+            text = None
+            if key[1] == "diff":
+                text = _git_show(self.repo, self.head_ref, rel)
+            if text is None:
+                p = self.repo / rel
+                text = p.read_text(errors="replace") if p.is_file() else None
+            self.cache[key] = text.splitlines() if text is not None else []
+        return self.cache[key]
+
+    def check(self, e):
+        lines = self.lines(e["file"], e.get("role", "ledger"))
+        if not (1 <= e["line"] <= len(lines)):
+            return f"{e['file']}:{e['line']} line does not exist"
+        line = lines[e["line"] - 1]
+        expect = e.get("expect", "")
+        if expect and expect not in line:
+            return (f"{e['file']}:{e['line']} expect {expect!r} "
+                    f"actual {line.strip()[:120]!r}")
+        return None
+
+
+def collect_citations(bundle):
+    """Every evidence citation in the bundle, deduplicated."""
+    evs = []
+    for c in bundle.get("claims", []):
+        evs += c.get("evidence", []) + c.get("counterexamples", [])
+    bnd = bundle.get("boundary") or {}
+    for fn in bnd.get("functions", []):
+        for c in fn.get("claims", []):
+            evs += c.get("evidence", [])
+    for s in (bundle.get("index") or {}).get("symbols", []):
+        evs.append(s["evidence"])
+    seen, out = set(), []
+    for e in evs:
+        key = (e["file"], e["line"], e.get("expect", ""), e.get("role", ""))
+        if key not in seen:
+            seen.add(key)
+            out.append(e)
+    return out
+
+
+# ---------- internal consistency ----------
+
+def consistency_problems(bundle):
+    """Recompute the bundle's arithmetic from its own claims."""
+    problems = []
+    sup = bundle.get("suppressed") or {}
+    if sup.get("count") != sum((sup.get("by_gate") or {}).values()):
+        problems.append(
+            f"suppressed count {sup.get('count')} != sum of by_gate "
+            f"{sum((sup.get('by_gate') or {}).values())}")
+    if bundle.get("kind") == "check":
+        flags = len(bundle.get("claims", []))
+        proven = bundle.get("proven_claims")
+        unproven = bundle.get("unproven_claims",
+                               bundle.get("must_confirm_total"))
+        denom = (proven or 0) + flags + (unproven or 0)
+        completeness = proven / denom if (proven or flags) else None
+        risk = bundle.get("risk") or {}
+        want_score = (round(1 - completeness, 3)
+                      if completeness is not None else None)
+        if risk.get("score") != want_score:
+            problems.append(
+                f"risk score {risk.get('score')} != recomputed "
+                f"{want_score} from proven={proven} flags={flags} "
+                f"unproven={unproven}")
+        want_summary = (f"nothing proven wrong, {proven} claims proven"
+                        if not flags else
+                        f"{flags} proven violation(s), {proven} claims proven")
+        if bundle.get("summary") != want_summary:
+            problems.append(
+                f"summary {bundle.get('summary')!r} != recomputed "
+                f"{want_summary!r}")
+        bnd = bundle.get("boundary") or {}
+        if bnd:
+            fn_proven = sum(f.get("proven", 0)
+                            for f in bnd.get("functions", []))
+            fn_unproven = sum(f.get("unproven", 0)
+                              for f in bnd.get("functions", []))
+            overflow = 1 if bnd.get("overflow_functions") else 0
+            if bnd.get("proven_claims") != fn_proven:
+                problems.append(
+                    f"boundary proven {bnd.get('proven_claims')} != "
+                    f"sum over functions {fn_proven}")
+            if bnd.get("unproven_claims") != fn_unproven + overflow:
+                problems.append(
+                    f"boundary unproven {bnd.get('unproven_claims')} != "
+                    f"sum over functions {fn_unproven} + overflow {overflow}")
+        for c in bundle.get("claims", []):
+            if c.get("verdict", {}).get("status") != "proven_violation":
+                problems.append(
+                    f"flag {c.get('id')} verdict status "
+                    f"{c.get('verdict', {}).get('status')!r} is not "
+                    f"proven_violation")
+            if not c.get("evidence"):
+                problems.append(f"flag {c.get('id')} carries no evidence")
+    if bundle.get("kind") == "scan":
+        for c in bundle.get("claims", []):
+            if c.get("verdict", {}).get("status") != "proven":
+                problems.append(
+                    f"scan claim {c.get('id')} verdict status "
+                    f"{c.get('verdict', {}).get('status')!r} is not proven")
+            if not c.get("evidence"):
+                problems.append(
+                    f"scan claim {c.get('id')} carries no evidence")
+    return problems
+
+
+# ---------- re-run comparison ----------
+
+def _verdict_fingerprint(bundle):
+    """The reproduced-verdict surface: everything except volatile
+    fields (seconds, absolute root) and free-text bases."""
+    fp = {
+        "kind": bundle.get("kind"),
+        "claims": sorted((c.get("kind"), c.get("claim"))
+                         for c in bundle.get("claims", [])),
+        "suppressed_by_gate": (bundle.get("suppressed") or {}).get("by_gate"),
+    }
+    if bundle.get("kind") == "check":
+        bnd = bundle.get("boundary") or {}
+        fp.update({
+            "proven_claims": bundle.get("proven_claims"),
+            "unproven_claims": bundle.get(
+                "unproven_claims", bundle.get("must_confirm_total")),
+            "boundary_proven": bnd.get("proven_claims"),
+            "boundary_unproven": bnd.get("unproven_claims"),
+            "boundary_claims": sorted(
+                (c.get("kind"), c.get("claim"),
+                 c.get("verdict", {}).get("status"))
+                for fn in bnd.get("functions", [])
+                for c in fn.get("claims", [])),
+        })
+    if bundle.get("kind") == "scan":
+        fp["symbols"] = len((bundle.get("index") or {}).get("symbols", []))
+    return fp
+
+
+def _rerun(packet, repo):
+    """Re-execute from the packet's embedded inputs. Returns the
+    reproduced bundle."""
+    inputs = packet["inputs"]
+    if packet["kind"] == "check":
+        from . import checker
+        return checker.check(
+            repo, inputs.get("diff_spec", "<packet>"),
+            knowledge=inputs.get("knowledge"),
+            run_boundary=inputs.get("boundary", True),
+            _diff=(inputs["diff_text"], inputs.get("head_ref"),
+                   packet["bundle"].get("diff", "packet diff")))
+    if packet["kind"] == "scan":
+        from . import scanner
+        return scanner.scan(repo)
+    raise ValueError(f"unknown packet kind {packet['kind']!r}")
+
+
+# ---------- verify entry points ----------
+
+def verify_packet(packet, repo, rerun=True):
+    """Returns (ok, report_lines)."""
+    lines, ok = [], True
+    bundle = packet["bundle"]
+    if digest_of(packet["inputs"], bundle) != packet.get("digest"):
+        lines.append("FAIL digest: packet contents were edited after "
+                     "sealing (digest does not recompute)")
+        return False, lines
+    lines.append(f"digest ok {packet['digest'][:16]}… "
+                 f"(inputs + bundle sealed, unedited)")
+
+    problems = consistency_problems(bundle)
+    if problems:
+        ok = False
+        lines += [f"FAIL consistency: {p}" for p in problems]
+    else:
+        lines.append("consistency ok (counts, suppressed, risk, "
+                     "summary recompute from the claims)")
+
+    reader = LineReader(repo, packet["inputs"].get("head_ref"))
+    citations = collect_citations(bundle)
+    misses = [m for m in (reader.check(e) for e in citations) if m]
+    if misses:
+        ok = False
+        lines.append(f"FAIL citations: {len(citations) - len(misses)}/"
+                     f"{len(citations)} hit")
+        lines += [f"  MISS {m}" for m in misses[:20]]
+    else:
+        lines.append(f"citations ok {len(citations)}/{len(citations)} "
+                     f"evidence lines opened firsthand, all hit")
+
+    if rerun:
+        try:
+            reproduced = _rerun(packet, repo)
+        except Exception as e:  # re-run itself failing is a verdict
+            lines.append(f"FAIL re-run: could not reproduce from "
+                         f"embedded inputs ({type(e).__name__}: {e})")
+            return False, lines
+        want, got = _verdict_fingerprint(bundle), \
+            _verdict_fingerprint(reproduced)
+        if want != got:
+            ok = False
+            lines.append("FAIL re-run: reproduced verdicts differ "
+                         "from the packet")
+            for key in sorted(set(want) | set(got)):
+                if want.get(key) != got.get(key):
+                    lines.append(f"  {key}: packet={want.get(key)!r} "
+                                 f"reproduced={got.get(key)!r}")
+        else:
+            proven = bundle.get("proven_claims")
+            lines.append(
+                f"re-run ok (verdicts reproduce from embedded inputs: "
+                f"{len(bundle.get('claims', []))} claim(s)"
+                + (f", proven={proven}" if proven is not None else "")
+                + f", suppressed="
+                  f"{(bundle.get('suppressed') or {}).get('count')})")
+    lines.append("PACKET HOLDS" if ok else "PACKET FAILS")
+    return ok, lines
+
+
+def verify_bundle(bundle, repo):
+    """A bare bundle (no packet): citations + consistency only.
+    Says plainly what it cannot establish — no digest, no embedded
+    inputs, so no re-run and no tamper evidence."""
+    lines, ok = [], True
+    lines.append("bare bundle, not a proof packet: no digest and no "
+                 "embedded inputs, so tampering and re-run cannot be "
+                 "checked — re-issue with --packet for full proof")
+    problems = consistency_problems(bundle)
+    if problems:
+        ok = False
+        lines += [f"FAIL consistency: {p}" for p in problems]
+    else:
+        lines.append("consistency ok (counts, suppressed, risk, "
+                     "summary recompute from the claims)")
+    reader = LineReader(repo)
+    citations = collect_citations(bundle)
+    misses = [m for m in (reader.check(e) for e in citations) if m]
+    if misses:
+        ok = False
+        lines.append(f"FAIL citations: {len(citations) - len(misses)}/"
+                     f"{len(citations)} hit")
+        lines += [f"  MISS {m}" for m in misses[:20]]
+    else:
+        lines.append(f"citations ok {len(citations)}/{len(citations)} "
+                     f"evidence lines opened firsthand, all hit")
+    lines.append("BUNDLE CHECKS PASS (not packet proof)" if ok
+                 else "BUNDLE CHECKS FAIL")
+    return ok, lines
