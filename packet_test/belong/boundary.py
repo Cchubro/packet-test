@@ -514,6 +514,15 @@ def _check_pure(fn, label):
             raise CannotRun(f"{label} is a generator/async")
         if isinstance(node, ast.Name) and node.id in UNSAFE_ROOTS:
             raise CannotRun(f"{label} references {node.id}")
+        # Dunder access is the escape hatch from the pure subset
+        # (().__class__.__subclasses__() reaches os/sys): a function
+        # that needs it is cannot_run (unproven), never probed.
+        if isinstance(node, ast.Attribute) and \
+                node.attr.startswith("__") and node.attr.endswith("__"):
+            raise CannotRun(f"{label} accesses dunder {node.attr}")
+        if isinstance(node, ast.Name) and node.id.startswith("__") \
+                and node.id != "__name__":
+            raise CannotRun(f"{label} references {node.id}")
         if isinstance(node, ast.Attribute):
             root = node
             while isinstance(root, ast.Attribute):
@@ -603,8 +612,17 @@ def _extract(fn, tree, text):
     return "\n\n".join(parts) + "\n"
 
 
-_RUNNER = """
-import json as _json, signal as _signal, sys as _sys
+# Probe execution (audit 2026-12-19): the extracted function used to
+# run in the runner process and outcomes were parsed from its
+# stdout, so a function could print a fake outcome JSON and forge
+# "proven" verdicts (and poison builtins for later probes). Now the
+# in-sandbox runner spawns one child per probe: the child's
+# stdout/stderr are discarded, and the outcome travels on a pipe fd
+# only the child harness writes, carrying a host-generated token
+# and the call index, both validated host-side. A printing (or
+# builtin-poisoning) function cannot reach the outcome channel.
+_CHILD = r"""
+import json as _json, os as _os, signal as _signal, sys as _sys
 class _ProbeTimeout(Exception):
     pass
 def _alarm(_sig, _frm):
@@ -621,88 +639,167 @@ def _dec(_v):
     if isinstance(_v, dict):
         return {_k: _dec(_x) for _k, _x in _v.items()}
     return _v
-_code = compile(_req["source"], "<belong-boundary>", "exec")
-for _call in _req["calls"]:
-    _g = {"__name__": "belong_boundary_probe"}
+def _emit(_outcome):
+    _os.write(_req["fd"], (_json.dumps(
+        {"i": _req["i"], "token": _req["token"],
+         "outcome": _outcome}) + "\n").encode())
+_g = {"__name__": "belong_boundary_probe"}
+try:
+    exec(compile(_req["source"], "<belong-boundary>", "exec"), _g)
+    _signal.setitimer(_signal.ITIMER_REAL, _req["timeout"])
     try:
-        exec(_code, _g)
-        _signal.setitimer(_signal.ITIMER_REAL, _req["timeout"])
-        try:
-            _v = _g[_req["fn"]](*[_dec(_a) for _a in _call["args"]],
-                                 **{_k: _dec(_x) for _k, _x
-                                    in _call["kwargs"].items()})
-        finally:
-            _signal.setitimer(_signal.ITIMER_REAL, 0)
-        print(_json.dumps({"status": "returned", "type": type(_v).__name__,
-                           "repr": repr(_v)[:200]}), flush=True)
-    except _ProbeTimeout:
-        print(_json.dumps({"status": "timeout"}), flush=True)
-    except BaseException as _e:
-        print(_json.dumps({"status": "raised", "exc": type(_e).__name__,
-                           "msg": str(_e)[:200]}), flush=True)
+        _v = _g[_req["fn"]](*[_dec(_a) for _a in _req["call"]["args"]],
+                             **{_k: _dec(_x) for _k, _x
+                                in _req["call"]["kwargs"].items()})
+    finally:
+        _signal.setitimer(_signal.ITIMER_REAL, 0)
+    _emit({"status": "returned", "type": type(_v).__name__,
+           "repr": repr(_v)[:200]})
+except _ProbeTimeout:
+    _emit({"status": "timeout"})
+except BaseException as _e:
+    _emit({"status": "raised", "exc": type(_e).__name__,
+           "msg": str(_e)[:200]})
+"""
+
+_RUNNER = r"""
+import json as _json, os as _os, select as _select
+import subprocess as _sp, sys as _sys
+_req = _json.loads(open('/work/_probe_payload.json').read())
+for _i, _call in enumerate(_req["calls"]):
+    _r, _w = _os.pipe()
+    _child_req = dict(_req, i=_i, call=_call, fd=_w)
+    _child_req.pop("calls", None)
+    try:
+        _p = _sp.Popen([_sys.executable, "-P", "-c", _req["child"]],
+                       stdin=_sp.PIPE, stdout=_sp.DEVNULL,
+                       stderr=_sp.DEVNULL, pass_fds=(_w,))
+    except OSError as _e:
+        _os.close(_r); _os.close(_w)
+        print(_json.dumps({"i": _i, "token": _req["token"], "outcome":
+              {"status": "cannot_run", "msg": str(_e)[:200]}}),
+              flush=True)
+        continue
+    _os.close(_w)
+    try:
+        _p.stdin.write(_json.dumps(_child_req).encode())
+        _p.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    _buf = b""
+    _deadline = _req["timeout"] + 5
+    while b"\n" not in _buf:
+        _ready, _, _ = _select.select([_r], [], [], _deadline)
+        if not _ready:
+            break
+        _chunk = _os.read(_r, 65536)
+        if not _chunk:
+            break
+        _buf += _chunk
+    _os.close(_r)
+    if _p.poll() is None:
+        _p.kill()
+    _p.wait()
+    _line = _buf.splitlines()[0] if _buf.splitlines() else b""
+    try:
+        _msg = _json.loads(_line)
+        assert _msg["i"] == _i and _msg["token"] == _req["token"]
+        print(_json.dumps(_msg), flush=True)
+    except Exception:
+        print(_json.dumps({"i": _i, "token": _req["token"], "outcome":
+              {"status": "cannot_run",
+               "msg": "probe child produced no outcome"}}), flush=True)
 """
 
 
+def _clean_outcome(raw):
+    """Validate one outcome from the runner; anything malformed is
+    cannot_run (unproven), never a proven/raised verdict."""
+    if not isinstance(raw, dict):
+        return {"status": "cannot_run", "msg": "malformed outcome"}
+    status = raw.get("status")
+    if status == "returned" and isinstance(raw.get("type"), str) \
+            and isinstance(raw.get("repr"), str):
+        return {"status": "returned", "type": raw["type"][:60],
+                "repr": raw["repr"][:200]}
+    if status == "raised" and isinstance(raw.get("exc"), str):
+        return {"status": "raised", "exc": raw["exc"][:60],
+                "msg": str(raw.get("msg", ""))[:200]}
+    if status == "timeout":
+        return {"status": "timeout"}
+    if status == "cannot_run":
+        return {"status": "cannot_run",
+                "msg": str(raw.get("msg", ""))[:200]}
+    return {"status": "cannot_run", "msg": "malformed outcome"}
+
+
 def _run_probes(source, fn_name, calls):
-    """Batch of isolated calls in one subprocess: fresh globals and a
-    per-probe timer for each call, so one probe cannot poison or hang
-    the rest. Outcomes align with calls; a dead runner leaves the
+    """Batch of isolated calls in the sandbox: one child process per
+    probe (fresh globals, per-probe timer, function output
+    discarded), so one probe cannot forge, poison, or hang the
+    rest. Outcomes align with calls; a dead runner leaves the
     remainder cannot_run (unproven, never a flag)."""
     if not calls:
         return []
+    import secrets
+    token = secrets.token_hex(16)
     payload = json.dumps({"source": source, "fn": fn_name,
-                          "timeout": PROBE_TIMEOUT_S,
+                          "timeout": PROBE_TIMEOUT_S, "token": token,
+                          "child": _CHILD,
                           "calls": [{"args": a, "kwargs": k}
                                     for a, k in calls]})
     outcomes = []
     # Probes execute extracted code, so they run in the sandbox or not
     # at all (fail-closed): payload and runner go in as files under the
     # work dir (the sandbox forwards no stdin), outcomes come back on
-    # stdout. No host-exec fallback exists in this tool.
-    runner = _RUNNER.replace(
-        "_req = _json.loads(_sys.stdin.read())",
-        "_req = _json.loads(open('/work/_probe_payload.json').read())")
-    pkg_parent = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))))
+    # stdout. No host-exec fallback exists in this tool. The sandbox
+    # runner is invoked by absolute path with -P and a temp cwd:
+    # `-m packet_test...` would let a packet_test/ package in the
+    # caller's cwd execute on the host (audit 2026-12-19, critical).
+    sandbox_runner = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "sandbox", "sandbox_run.py")
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-           "PYTHONPATH": pkg_parent}
+           "PYTHONSAFEPATH": "1"}
     # Clamp to the sandbox cap ceilings (timeout 480 / cpu 240): a
     # budget above the ceiling is refused by the runner and every
     # probe would land cannot_run instead of running.
-    budget = min(240, int(15 + len(calls) * (PROBE_TIMEOUT_S + 0.5)))
+    budget = min(240, int(15 + len(calls) * (PROBE_TIMEOUT_S + 1.5)))
     try:
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "_probe_runner.py"), "w") as f:
-                f.write(runner)
+                f.write(_RUNNER)
             with open(os.path.join(td, "_probe_payload.json"), "w") as f:
                 f.write(payload)
             r = subprocess.run(
-                [sys.executable, "-m", "packet_test.sandbox.sandbox_run",
+                [sys.executable, "-P", sandbox_runner,
                  "--workdir", td, "--timeout", str(budget),
                  "--cpu", str(budget), "--mem", "512", "--disk", "64",
-                 "--", "/usr/bin/python3", "/work/_probe_runner.py"],
+                 "--", "/usr/bin/python3", "-P", "/work/_probe_runner.py"],
                 capture_output=True, text=True,
-                timeout=budget + 15, env=env)
+                timeout=budget + 15, env=env, cwd=td)
             if r.returncode == 3 and not r.stdout.strip():
                 msg = (r.stderr.strip().splitlines() or
                        ["sandbox refused"])[-1][:200]
                 return [{"status": "cannot_run",
                          "msg": f"sandbox unavailable: {msg}"}] * len(calls)
-        for line in r.stdout.splitlines():
-            if line.strip():
-                try:
-                    outcomes.append(json.loads(line))
-                except ValueError:
-                    break
+            stdout = r.stdout
     except subprocess.TimeoutExpired as e:
-        for line in (e.stdout or b"").decode(errors="replace").splitlines():
-            if line.strip():
-                try:
-                    outcomes.append(json.loads(line))
-                except ValueError:
-                    break
+        stdout = (e.stdout or b"").decode(errors="replace")
     except OSError as e:
         return [{"status": "cannot_run", "msg": str(e)[:200]}] * len(calls)
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            break
+        # Only the runner's token+index lines count, in order.
+        if not isinstance(msg, dict) or msg.get("token") != token \
+                or msg.get("i") != len(outcomes):
+            break
+        outcomes.append(_clean_outcome(msg.get("outcome")))
     while len(outcomes) < len(calls):
         outcomes.append({"status": "cannot_run",
                          "msg": "runner exited before this probe"})

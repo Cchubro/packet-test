@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 
-# Directories never hashed: build artifacts, caches, version control.
+# Directories never hashed: build artifacts, caches, version control,
+# and credential stores (a repo-local .aws/.ssh is a credential
+# surface, not source).
 EXCLUDED_DIRS = {
     ".git",
     ".hg",
@@ -28,11 +31,51 @@ EXCLUDED_DIRS = {
     "build",
     ".mypy_cache",
     ".ruff_cache",
+    ".aws",
+    ".ssh",
+    ".gnupg",
+    ".kube",
 }
+
+# Directories whose mere presence is a credential finding.
+CREDENTIAL_DIRS = {".aws", ".ssh", ".gnupg", ".kube"}
 
 # File suffixes / names never hashed.
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".pyd", ".so", ".o")
 EXCLUDED_BASENAMES = {"receipt.json"}
+
+# Credential-shaped basenames: never hashed, never copied into the
+# sandbox, and surfaced by credential_files() so prove/verify can
+# refuse instead of silently sealing around them. Code modules that
+# merely talk about credentials (credentials.py, auth.py,
+# tokenizer.py) are source, not credentials, and stay in.
+_CREDENTIAL_BASENAMES = {
+    ".envrc", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+    ".dockercfg", ".htpasswd", "credentials",
+}
+_CREDENTIAL_SUFFIXES = (
+    ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx",
+    ".ovpn", ".ppk",
+)
+_CREDENTIAL_RE = re.compile(
+    r"^(?:"
+    r"\.env(?:\..*)?"                                   # .env, .env.*, .env.example
+    r"|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..*)?"           # ssh keys (+ .pub)
+    r"|(?:credentials|secrets?|tokens?|auth)"
+    r"\.(?:json|ya?ml|toml|ini|txt|env)"                # credential data files
+    r"|service[-_]?account.*\.json"                     # cloud SA keys
+    r"|private[-_]?key(?:\..*)?"                        # private-key.*
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_credential_name(name: str) -> bool:
+    """True if a basename is credential-shaped."""
+    low = name.lower()
+    return (low in _CREDENTIAL_BASENAMES
+            or low.endswith(_CREDENTIAL_SUFFIXES)
+            or bool(_CREDENTIAL_RE.match(name)))
 
 
 def is_excluded(path: str, root: str) -> bool:
@@ -43,15 +86,40 @@ def is_excluded(path: str, root: str) -> bool:
         return True
     name = parts[-1]
     # Credential files are never inputs and never enter the sandbox
-    # copy: .env and friends are excluded from both, by construction.
-    if name == ".env" or (name.startswith(".env.") and not name.endswith(
-            (".example", ".sample", ".template"))):
+    # copy, by construction (the copy and the snapshot share this).
+    if is_credential_name(name):
         return True
     if name in EXCLUDED_BASENAMES or name.endswith(".receipt.json"):
         return True
     if name.endswith(EXCLUDED_SUFFIXES):
         return True
     return False
+
+
+def credential_files(root: str) -> list[str]:
+    """Credential-shaped paths present in the tree (repo-relative,
+    names only -- contents are never read). Excluded build/vendor
+    dirs are not descended into: what cannot enter the sandbox or
+    the packet is not a finding. A credential directory is reported
+    once, as the directory."""
+    root = os.path.abspath(root)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        keep = []
+        for d in dirnames:
+            if d in CREDENTIAL_DIRS:
+                found.append(os.path.relpath(
+                    os.path.join(dirpath, d), root).replace(os.sep, "/")
+                    + "/")
+            elif d not in EXCLUDED_DIRS and not os.path.islink(
+                    os.path.join(dirpath, d)):
+                keep.append(d)
+        dirnames[:] = keep
+        for name in filenames:
+            if is_credential_name(name):
+                found.append(os.path.relpath(
+                    os.path.join(dirpath, name), root).replace(os.sep, "/"))
+    return sorted(found)
 
 
 def sha256_file(path: str) -> str:

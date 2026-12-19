@@ -254,7 +254,7 @@ def naming_convention(label, names_with_ev, pattern, pattern_name):
     return None  # below evidence bar: silence. Caller counts suppression.
 
 
-def git_history(root):
+def git_history(root, ref=None):
     def run(*args):
         try:
             r = run_git(root, *args, timeout=30)
@@ -265,7 +265,7 @@ def git_history(root):
     if top is None:
         return {"is_git": False, "note": "not a git work tree; no history evidence"}
     log = run("log", "--format=%H%x09%ad%x09%s", "--date=short", "-n", "500",
-              "--", ".") or ""
+              *([ref] if ref else []), "--", ".") or ""
     commits = []
     for line in log.splitlines():
         parts = line.split("\t", 2)
@@ -281,7 +281,7 @@ def git_history(root):
                  "decisions; a human confirms before citing one as authority"),
     }
 
-def git_file_ledger(root):
+def git_file_ledger(root, ref=None):
     """Map repo-relative file -> ledger entries (commits touching it).
     Project history is the ledger: a convention claim cites the commit
     where its evidence first appears, and any decision commit touching
@@ -304,7 +304,8 @@ def git_file_ledger(root):
     if prefix == ".":
         prefix = ""
     log = run("log", "--format=%x01%H%x09%ad%x09%s", "--date=short",
-              "--name-only", "-n", "500", "--", ".")
+              "--name-only", "-n", "500", *([ref] if ref else []),
+              "--", ".")
     if not log:
         return {}
     per_file = {}
@@ -354,7 +355,7 @@ def make_claim(cid, kind, claim, evidence_list, verdict_basis, per_file,
             "ledger": ledger_for(evidence_list, per_file)}
 
 
-def scan(root):
+def scan(root, history_root=None, history_ref=None):
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise SystemExit(f"not a directory: {root}")
@@ -523,8 +524,9 @@ def scan(root):
     import_kinds = collections.Counter(i["kind"] for i in imports)
     third_party = collections.Counter(i["module"].split(".")[0] for i in imports
                                       if i["kind"] == "third_party")
-    git = git_history(root)
-    per_file_ledger = git_file_ledger(root)
+    git = git_history(history_root or root, history_ref)
+    per_file_ledger = git_file_ledger(history_root or root,
+                                      history_ref)
 
     # ---- Proof bundle assembly: claim -> evidence -> verdict ----
     # Silence is scarcity: anything below its evidence bar is suppressed
@@ -647,6 +649,30 @@ def scan(root):
         },
         "ledger": git,
     }
+
+
+def knowledge_fingerprint(k):
+    """Deterministic identity of a ledger scan, for fresh-scan
+    comparison on verify: claims, symbol index, inventory shape.
+    A forged embedded ledger does not reproduce this from the repo."""
+    import hashlib
+    body = {
+        "claims": sorted((c.get("id"), c.get("kind"), c.get("claim"))
+                         for c in k.get("claims", [])),
+        "symbols": sorted(
+            (s.get("name"), s.get("kind"), s.get("scope"),
+             (s.get("evidence") or {}).get("file"),
+             (s.get("evidence") or {}).get("line"))
+            for s in (k.get("index") or {}).get("symbols", [])),
+        "inventory": {
+            "files_total": (k.get("inventory") or {}).get("files_total"),
+            "python_files": (k.get("inventory") or {}).get("python_files"),
+        },
+        "ledger_commits": (k.get("ledger") or {}).get("commits_scanned"),
+    }
+    return hashlib.sha256(json.dumps(
+        body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
 
 def render_md(k):
     L = [f"# Proof bundle — {k['root']}", "",

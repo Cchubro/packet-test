@@ -29,6 +29,11 @@ that can be re-derived without trusting the packet:
    re-running, the way a node verifies a block instead of trusting
    the miner.
 
+Reproducing is not holding: a check packet verifies as holding
+only when the reproduced leg is clean (no flags, no
+must-confirm/unproven, boundary probes ran). A resealed packet
+whose leg reproduces a failure still fails.
+
 Silence packets verify the same way: "nothing proven wrong, N claims
 proven" reproduces or it does not.
 
@@ -260,7 +265,13 @@ def _verdict_fingerprint(bundle):
                 for c in fn.get("claims", [])),
         })
     if bundle.get("kind") == "scan":
-        fp["symbols"] = len((bundle.get("index") or {}).get("symbols", []))
+        fp["symbols"] = sorted(
+            (s.get("name"), (s.get("evidence") or {}).get("file"),
+             (s.get("evidence") or {}).get("line"))
+            for s in (bundle.get("index") or {}).get("symbols", []))
+        fp["scan_claims"] = sorted(
+            (c.get("id"), c.get("kind"), c.get("claim"))
+            for c in bundle.get("claims", []))
     return fp
 
 
@@ -275,7 +286,8 @@ def _rerun(packet, repo):
             knowledge=inputs.get("knowledge"),
             run_boundary=inputs.get("boundary", True),
             _diff=(inputs["diff_text"], inputs.get("head_ref"),
-                   packet["bundle"].get("diff", "packet diff")))
+                   packet["bundle"].get("diff", "packet diff"),
+                   inputs.get("base_ref")))
     if packet["kind"] == "scan":
         from . import scanner
         return scanner.scan(repo)
@@ -319,6 +331,49 @@ def verify_packet(packet, repo, rerun=True):
         lines.append(f"citations ok {len(citations)}/{len(citations)} "
                      f"evidence lines opened firsthand, all hit")
 
+    # Fresh-scan leg: the embedded ledger must reproduce from the
+    # repo's base tree. Re-running with packet-embedded knowledge
+    # alone lets a forged ledger reproduce cleanly (H12); citations
+    # never covered the embedded index.
+    if packet.get("kind") == "check":
+        inputs = packet["inputs"]
+        base_ref = inputs.get("base_ref")
+        if not base_ref:
+            ok = False
+            lines.append("FAIL ledger: packet carries no base ref; "
+                         "the embedded ledger cannot be fresh-scan "
+                         "verified against the repo")
+        elif rerun:
+            try:
+                from . import checker, scanner
+                fresh = checker.scan_base(repo, base_ref)
+                # Recompute from the embedded knowledge itself: a
+                # sealed fingerprint field alone can be left stale
+                # while the ledger under it is forged.
+                want_fp = scanner.knowledge_fingerprint(
+                    inputs.get("knowledge") or {})
+                sealed_fp = inputs.get("ledger_fingerprint")
+                if sealed_fp and sealed_fp != want_fp:
+                    ok = False
+                    lines.append(
+                        "FAIL ledger: sealed ledger_fingerprint does "
+                        "not recompute from the embedded ledger")
+                got_fp = scanner.knowledge_fingerprint(fresh)
+                if want_fp != got_fp:
+                    ok = False
+                    lines.append(
+                        "FAIL ledger: embedded ledger does not "
+                        "fresh-scan reproduce from base "
+                        f"{str(base_ref)[:12]} (fingerprint "
+                        f"{want_fp[:12]} vs fresh {got_fp[:12]})")
+                else:
+                    lines.append(
+                        "ledger ok (embedded ledger fresh-scan "
+                        f"reproduces from base {str(base_ref)[:12]})")
+            except Exception as e:
+                ok = False
+                lines.append(f"FAIL ledger: fresh scan failed "
+                             f"({type(e).__name__}: {e})")
     if rerun:
         try:
             reproduced = _rerun(packet, repo)
@@ -348,6 +403,24 @@ def verify_packet(packet, repo, rerun=True):
         lines.append("WEAKENED: claim re-run skipped (--no-rerun); "
                      "this is not packet proof")
         ok = False
+    # Reproducing is not holding: a check packet holds only when the
+    # reproduced leg is clean -- no flags, no must-confirm/unproven,
+    # boundary probes actually ran. Anyone can reseal, so the pass
+    # is recomputed from the bundle, never read from a sealed bit
+    # (audit 2026-12-19: resealed holds=True verified clean).
+    if packet.get("kind") == "check":
+        flags = len(bundle.get("claims", []))
+        must_confirm = bundle.get("must_confirm_total") or 0
+        unproven = bundle.get("unproven_claims") or 0
+        boundary_ran = packet["inputs"].get("boundary") is True
+        if flags or must_confirm or unproven or not boundary_ran:
+            lines.append(
+                f"FAIL claim leg does not hold: {flags} flag(s), "
+                f"must-confirm {must_confirm}, unproven {unproven}"
+                + ("" if boundary_ran else
+                   ", boundary probes did not run (--no-boundary)")
+                + " -- a reproduced failing leg is still failing")
+            ok = False
     lines.append("PACKET HOLDS" if ok else "PACKET FAILS")
     return ok, lines
 

@@ -76,10 +76,11 @@ import sys
 import time
 from pathlib import Path
 
-from ..gitutil import run_git, valid_ref
+from ..gitutil import run_git, run_git_bytes, valid_ref
 from . import boundary, packet, scanner
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 FLAG_SHARE_BAR = 0.90
 PRIMITIVE_ROOTS = ("subprocess", "os", "shutil", "urllib", "requests")
 BUILTINS = set(dir(builtins))
@@ -197,61 +198,289 @@ def acquire_diff(repo, spec):
             spec, f"commit {spec} vs parent")
 
 
+
+def _rev_parse(repo, ref):
+    r = git(repo, "rev-parse", "--verify", "--quiet",
+            f"{ref}^{{commit}}", check=False)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def resolve_base(repo, spec):
+    """Base commit sha the diff is measured from, or None when the
+    spec carries no base (diff file / stdin / non-git). The ledger
+    is scanned from this base, never from the tree containing the
+    change under review (audit 2026-12-19 H12)."""
+    top, _ = repo_prefix(repo)
+    if top is None:
+        return None
+    if spec in ("WORKTREE", "STAGED"):
+        return _rev_parse(top, "HEAD")
+    if ".." in spec:
+        if "..." in spec:
+            a, _, b = spec.partition("...")
+            r = git(top, "merge-base", a or "HEAD", b or "HEAD",
+                    check=False)
+            return r.stdout.strip() if r.returncode == 0 else None
+        a = spec.split("..")[0]
+        return _rev_parse(top, a or "HEAD")
+    if valid_ref(spec) and not Path(spec).expanduser().is_file():
+        parent = _rev_parse(top, f"{spec}^")
+        if parent:
+            return parent
+        return EMPTY_TREE if _rev_parse(top, spec) else None
+    return None
+
+
+def scan_base(repo, base_ref):
+    """Ledger scan of the base tree: extract it (hardened git
+    archive, no links, capped) and scan that, with git history
+    taken from the real repo up to the base ref."""
+    import io
+    import tarfile
+    import tempfile
+    top, prefix = repo_prefix(repo)
+    if top is None:
+        raise SystemExit("base scan: repo is not in a git tree")
+    args = ["archive", "--format=tar", base_ref]
+    if prefix:
+        args += ["--", prefix]
+    r = run_git_bytes(top, *args, timeout=120)
+    if r.returncode != 0:
+        raise SystemExit(
+            f"base scan: git archive {base_ref[:12]} failed: "
+            f"{r.stderr.decode(errors='replace').strip()[:200]}")
+    if len(r.stdout) > 256 * 1024 * 1024:
+        raise SystemExit("base scan: base tree over 256MB cap")
+    with tempfile.TemporaryDirectory(prefix="belong-base-") as td:
+        root = Path(td)
+        total = 0
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+            for member in tf.getmembers():
+                name = member.name
+                if prefix and name.startswith(prefix + "/"):
+                    name = name[len(prefix) + 1:]
+                if not name or name == prefix:
+                    continue
+                parts = Path(name).parts
+                if Path(name).is_absolute() or ".." in parts:
+                    continue
+                if not member.isfile():
+                    continue  # links/dirs/devices never extracted
+                total += member.size
+                if total > 256 * 1024 * 1024:
+                    raise SystemExit("base scan: base tree over cap")
+                dest = root / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is not None:
+                    dest.write_bytes(src.read())
+        if base_ref == EMPTY_TREE:
+            return scanner.scan(root)
+        return scanner.scan(root, history_root=repo,
+                            history_ref=base_ref)
+
+
+def recompute_diff(repo, base_ref):
+    """Diff from base to the current worktree, untracked included:
+    what the behavior leg actually copies and runs."""
+    top, prefix = repo_prefix(repo)
+    if top is None or not base_ref:
+        return None
+    path_args = ["--", prefix] if prefix else ["--", "."]
+    r = git(top, "diff", "--end-of-options", base_ref,
+            *path_args, check=False)
+    if r.returncode != 0:
+        return None
+    return r.stdout + _untracked_diff(top, prefix)
+
+
+def diff_binding(repo, base_ref, diff_text):
+    """(bound, reason): the embedded diff describes exactly the
+    tree under test -- same files, same added/removed lines, same
+    binary/rename/mode shape as base -> worktree recomputed now.
+    An empty diff over a dirty tree is unbound."""
+    if not base_ref:
+        return False, ("no base ref for this diff spec; the claim "
+                       "leg cannot be bound to the tested tree")
+    recomputed = recompute_diff(repo, base_ref)
+    if recomputed is None:
+        return False, f"cannot recompute diff from base {base_ref[:12]}"
+    _, prefix = repo_prefix(repo)
+    want = sorted(f.fingerprint() for f in parse_diff(diff_text, prefix))
+    got = sorted(f.fingerprint()
+                 for f in parse_diff(recomputed, prefix))
+    if want != got:
+        want_paths = sorted({f[1] or f[0] for f in want})
+        got_paths = sorted({f[1] or f[0] for f in got})
+        return False, ("diff does not describe the tested tree: "
+                       f"diff files {want_paths} vs base->worktree "
+                       f"files {got_paths}")
+    return True, f"diff recomputes exactly from base {base_ref[:12]}"
+
+
 class FileDiff:
     def __init__(self, old, new):
         self.old, self.new = old, new
         self.added = {}      # new-file line no -> text
-        self.removed = 0
-        self.is_new = old == "/dev/null"
-        self.is_deleted = new == "/dev/null"
+        self.removed_lines = []  # removed line texts, in order
+        self.is_binary = False
+        self.is_rename = False
+        self.is_copy = False
+        self.mode_change = None  # (old_mode, new_mode)
+
+    @property
+    def removed(self):
+        return len(self.removed_lines)
+
+    @property
+    def is_new(self):
+        return self.old == "/dev/null"
+
+    @property
+    def is_deleted(self):
+        return self.new == "/dev/null"
 
     @property
     def path(self):
         return self.new if not self.is_deleted else self.old
 
+    def fingerprint(self):
+        """Content identity for diff-to-tree binding: metadata plus
+        exact added/removed lines (context and index hashes excluded)."""
+        return (self.old, self.new, self.is_binary, self.is_rename,
+                self.is_copy, self.mode_change,
+                tuple(sorted(self.added.items())),
+                tuple(self.removed_lines))
+
+
+def _diff_path(raw):
+    raw = raw.strip().split("\t")[0]
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            raw = bytes(raw[1:-1], "utf-8").decode("unicode_escape")
+        except UnicodeDecodeError:
+            pass
+    return raw[2:] if raw[:2] in ("a/", "b/") else raw
+
 
 def parse_diff(text, prefix=""):
-    files, cur, new_line = [], None, None
-    for raw in text.splitlines():
+    """Parse a unified diff hunk-aware: inside a hunk, line counts
+    decide what is content, so an added line whose text starts with
+    "++" (diff line "+++ ...") is content, not a header. Files with
+    no hunks -- binary, pure rename/copy, mode-only, deleted -- are
+    still emitted, never invisible (audit 2026-12-19 M12: is_deleted
+    was computed before new was set and always False; binary/rename/
+    mode diffs produced no FileDiff at all)."""
+    files, cur = [], None
+    new_line = old_left = new_left = 0
+    in_hunk = False
+
+    def finish():
+        nonlocal cur
+        if cur is not None and (cur.old is not None or cur.new is not None):
+            if cur.new is None:
+                cur.new = cur.old
+            if cur.old is None:
+                cur.old = cur.new
+            files.append(cur)
+        cur = None
+
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        # Sloppy hand-written hunks may understate counts; extra
+        # +/- lines right after a hunk are content unless they are
+        # the next file's ---/+++ header pair (lookahead decides).
+        extra = in_hunk and old_left <= 0 and new_left <= 0 and (
+            raw.startswith(("+", "-")) and not (
+                raw.startswith("--- ")
+                and idx + 1 < len(lines)
+                and lines[idx + 1].startswith("+++ ")))
+        if in_hunk and (old_left > 0 or new_left > 0 or extra):
+            if raw.startswith("+"):
+                cur.added[new_line] = raw[1:]
+                new_line += 1
+                new_left -= 1
+            elif raw.startswith("-"):
+                cur.removed_lines.append(raw[1:])
+                old_left -= 1
+            elif raw.startswith("\\"):
+                pass  # "\\ No newline at end of file"
+            else:  # context (leading space, or empty line)
+                new_line += 1
+                old_left -= 1
+                new_left -= 1
+            continue
+        in_hunk = False
         if raw.startswith("diff --git "):
-            cur, new_line = None, None
+            finish()
+            cur = FileDiff(None, None)
+            rest = raw[len("diff --git "):]
+            # Paths with spaces are quoted by git; the ---/+++ and
+            # rename lines below are authoritative when present.
+            parts = rest.split(" b/", 1)
+            if len(parts) == 2 and parts[0].startswith("a/"):
+                cur.old = _diff_path(parts[0])
+                cur.new = _diff_path("b/" + parts[1])
+            continue
+        if cur is None:
+            if raw.startswith("--- "):
+                cur = FileDiff(_diff_path(raw[4:]), None)
             continue
         if raw.startswith("--- "):
-            old = raw[4:].strip().split("\t")[0]
-            cur = FileDiff(old[2:] if old.startswith("a/") else old, None)
-            continue
-        if raw.startswith("+++ ") and cur is not None:
-            new = raw[4:].strip().split("\t")[0]
-            cur.new = new[2:] if new.startswith("b/") else new
-            files.append(cur)
-            continue
-        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
-        if m and cur is not None:
-            new_line = int(m.group(1))
-            continue
-        if cur is None or new_line is None:
-            continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            cur.added[new_line] = raw[1:]
-            new_line += 1
-        elif raw.startswith("-") and not raw.startswith("---"):
-            cur.removed += 1
-        elif raw.startswith("\\"):
-            pass
+            if cur.added or cur.removed_lines:
+                finish()
+                cur = FileDiff(None, None)
+            cur.old = _diff_path(raw[4:])
+        elif raw.startswith("+++ "):
+            cur.new = _diff_path(raw[4:])
+        elif raw.startswith("rename from "):
+            cur.is_rename = True
+            cur.old = raw[len("rename from "):].strip()
+        elif raw.startswith("rename to "):
+            cur.is_rename = True
+            cur.new = raw[len("rename to "):].strip()
+        elif raw.startswith("copy from "):
+            cur.is_copy = True
+            cur.old = raw[len("copy from "):].strip()
+        elif raw.startswith("copy to "):
+            cur.is_copy = True
+            cur.new = raw[len("copy to "):].strip()
+        elif raw.startswith("new file mode "):
+            cur.old = "/dev/null"
+            mode = raw[len("new file mode "):].strip()
+            cur.mode_change = (None, mode)
+        elif raw.startswith("deleted file mode "):
+            cur.new = "/dev/null"
+            mode = raw[len("deleted file mode "):].strip()
+            cur.mode_change = (mode, None)
+        elif raw.startswith("old mode "):
+            cur.mode_change = (raw[len("old mode "):].strip(),
+                               (cur.mode_change or (None, None))[1])
+        elif raw.startswith("new mode "):
+            cur.mode_change = ((cur.mode_change or (None, None))[0],
+                               raw[len("new mode "):].strip())
+        elif raw.startswith("Binary files ") or raw == "GIT binary patch":
+            cur.is_binary = True
+            m = re.match(r"Binary files (?:a/)?(.+?) and (?:b/)?(.+?) differ", raw)
+            if m:
+                if m.group(1) == "/dev/null":
+                    cur.old = "/dev/null"
+                if m.group(2) == "/dev/null":
+                    cur.new = "/dev/null"
         else:
-            new_line += 1
-    # normalize to repo-relative paths
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw)
+            if m:
+                old_left = int(m.group(2)) if m.group(2) is not None else 1
+                new_line = int(m.group(3))
+                new_left = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = True
+    finish()
     out = []
     for f in files:
         for attr in ("old", "new"):
             v = getattr(f, attr)
             if v and v != "/dev/null" and prefix and v.startswith(prefix + "/"):
                 setattr(f, attr, v[len(prefix) + 1:])
-        if prefix and f.path != "/dev/null" and not (
-                f.path.startswith(prefix + "/") or "/" not in f.path):
-            # path outside the repo subtree (shouldn't happen: diff was
-            # pathspec-limited); keep it, it will count as unproven.
-            pass
         out.append(f)
     return out
 
@@ -410,13 +639,13 @@ def check(repo, spec, knowledge=None, run_boundary=True, _diff=None):
     _diff=(diff_text, head_ref, desc) injects an already-acquired
     diff — the proof-packet re-run path, where the diff comes from
     the packet's embedded inputs, not from the repo."""
-    bundle, _, _, _ = _check(repo, spec, knowledge, run_boundary, _diff)
+    bundle, _, _, _, _ = _check(repo, spec, knowledge, run_boundary, _diff)
     return bundle
 
 
 def check_packet(repo, spec, knowledge=None, run_boundary=True):
     """Check, then seal bundle + exact inputs into a proof packet."""
-    bundle, diff_text, head_ref, knowledge = _check(
+    bundle, diff_text, head_ref, knowledge, base_ref = _check(
         repo, spec, knowledge, run_boundary, None)
     import hashlib
     inputs = {
@@ -425,6 +654,8 @@ def check_packet(repo, spec, knowledge=None, run_boundary=True):
         "diff_text": diff_text,
         "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
         "head_ref": head_ref,
+        "base_ref": base_ref,
+        "ledger_fingerprint": scanner.knowledge_fingerprint(knowledge),
         "boundary": run_boundary,
         "knowledge": knowledge,
     }
@@ -435,15 +666,62 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
     t0 = time.perf_counter()
     repo = Path(repo).expanduser().resolve()
     supplied = knowledge is not None
-    if knowledge is None:
-        knowledge = scanner.scan(repo)
-    ledger = Ledger(knowledge)
     _, prefix = repo_prefix(repo)
     if _diff is not None:
-        diff_text, head_ref, desc = _diff
+        diff_text, head_ref, desc = _diff[:3]
+        base_ref = _diff[3] if len(_diff) > 3 else None
     else:
         diff_text, head_ref, desc = acquire_diff(repo, spec)
+        base_ref = resolve_base(repo, spec)
+        if base_ref is None:
+            # Diff file / stdin: bindable only if it recomputes
+            # exactly from HEAD to the worktree.
+            candidate = resolve_base(repo, "WORKTREE")
+            if candidate and diff_binding(repo, candidate,
+                                           diff_text)[0]:
+                base_ref = candidate
+    if knowledge is None:
+        if base_ref:
+            knowledge = scan_base(repo, base_ref)
+            ledger_basis_kind = f"base ref {base_ref[:12]} scan"
+        else:
+            knowledge = scanner.scan(repo)
+            ledger_basis_kind = ("current tree scan (no base ref; "
+                                 "unbound)")
+    else:
+        ledger_basis_kind = "supplied knowledge"
+    ledger = Ledger(knowledge)
     fds = parse_diff(diff_text, prefix)
+    # Definitions the diff itself adds resolve calls within the
+    # diff (a helper and its caller in one change); conventions
+    # and utilities still come from the base ledger only.
+    for fd in fds:
+        if fd.is_deleted or not fd.path.endswith(".py"):
+            continue
+        text = post_image(repo, fd, head_ref)
+        if text is None:
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        stem = Path(fd.path).stem
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                sym = {"name": node.name, "kind": "function",
+                       "scope": "module", "file_kind": "source",
+                       "args": [a.arg for a in node.args.args]
+                       if hasattr(node, "args") else [],
+                       "evidence": ev(fd.path, node.lineno,
+                                      text.splitlines()[node.lineno - 1]
+                                      if node.lineno <= len(
+                                          text.splitlines()) else "",
+                                      node.name, "diff")}
+                if node.name not in ledger.module_defs.get(stem, {}):
+                    ledger.module_defs[stem][node.name] = sym
+                    ledger.module_files[stem].add(fd.path)
+                    ledger.by_name[node.name].append(sym)
     _graph_cache = []
     def graph_parts():
         if not _graph_cache:
@@ -465,8 +743,30 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
 
     for fd in fds:
         rel = fd.path
+        # Shapes the claim leg cannot mechanically verify are
+        # must-confirm, never silently skipped (M12: prove could
+        # hold over deletions/binary/rename/mode changes).
         if fd.is_deleted:
+            unproven.append(f"{rel}: file deleted — callers and "
+                            "references to it are not mechanically "
+                            "checked")
             continue
+        if fd.is_binary:
+            unproven.append(f"{rel}: binary change — content not "
+                            "mechanically checked")
+            continue
+        if fd.is_rename or fd.is_copy:
+            unproven.append(f"{fd.old} -> {fd.new}: "
+                            f"{'rename' if fd.is_rename else 'copy'} "
+                            "— references to the old path are not "
+                            "mechanically checked")
+        if fd.mode_change and fd.mode_change[0] and fd.mode_change[1] \
+                and fd.mode_change[0] != fd.mode_change[1]:
+            unproven.append(f"{rel}: mode change "
+                            f"{fd.mode_change[0]} -> {fd.mode_change[1]}"
+                            " — not mechanically checked")
+            if not fd.added:
+                continue
         if not rel.endswith(".py") or scanner.classify(Path(rel).parts, Path(rel).name) == "fixture":
             if fd.added:
                 unproven.append(f"{rel}: changed file is not Python source "
@@ -782,6 +1082,7 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
                    "diff_sha256": hashlib.sha256(
                        diff_text.encode()).hexdigest(),
                    "head_ref": head_ref,
+                   "base_ref": base_ref,
                    "boundary": run_boundary,
                    "note": "the proof packet (--packet) embeds the "
                            "diff text and ledger themselves; this "
@@ -805,11 +1106,10 @@ def _check(repo, spec, knowledge, run_boundary, _diff):
         "must_confirm": unproven[:5],
         "must_confirm_total": len(unproven),
         "ledger_basis": f"{len(ledger.claims)} proven claims, {len(ledger.symbols)} "
-                        f"indexed symbols from the current tree scan"
-                        + (" (supplied knowledge file)" if supplied else ""),
+                        f"indexed symbols from the {ledger_basis_kind}",
         "check_seconds": round(elapsed, 3),
     }
-    return bundle, diff_text, head_ref, knowledge
+    return bundle, diff_text, head_ref, knowledge, base_ref
 
 
 def render_md(b):

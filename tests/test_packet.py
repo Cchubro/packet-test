@@ -31,13 +31,16 @@ class PacketTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_packet_holds_and_reproduces(self):
+    def test_flagged_packet_reproduces_but_does_not_hold(self):
+        # Reproducing is not holding (audit 2026-12-19): a packet
+        # whose leg reproduces a flag fails verify, however sealed.
         self.assertEqual(self.packet["schema"], "belong/proof-packet/v1")
         kinds = [c["kind"] for c in self.packet["bundle"]["claims"]]
         self.assertIn("invented_function", kinds)
         ok, lines = packet.verify_packet(self.packet, self.root)
-        self.assertTrue(ok, "\n".join(lines))
-        self.assertIn("PACKET HOLDS", lines[-1])
+        self.assertFalse(ok, "\n".join(lines))
+        self.assertIn("PACKET FAILS", lines[-1])
+        self.assertTrue(any("re-run ok" in l for l in lines), lines)
 
     def test_edited_verdict_breaks_digest(self):
         p = copy.deepcopy(self.packet)
@@ -71,15 +74,14 @@ class PacketTest(unittest.TestCase):
         self.assertTrue(any("citations" in l for l in lines), lines)
 
     def test_silence_packet_holds(self):
+        # H12: the diff must describe the tested tree, so this is a
+        # real WORKTREE change, not a hand-written diff file over an
+        # unchanged tree (that shape no longer holds).
+        (self.root / "x.diff").unlink()
         (self.root / "app.py").write_text(
             "from core import load_rows\n\n\n"
-            "def main():\n    return load_rows('x')\n")
-        clean = ("diff --git a/app.py b/app.py\n--- a/app.py\n"
-                 "+++ b/app.py\n@@ -4,2 +4,2 @@\n def main():\n"
-                 "-    return load_rows('y')\n"
-                 "+    return load_rows('x')\n")
-        p = checker.check_packet(
-            self.root, write_diff(self.root, "clean.diff", clean))
+            "def main():\n    return load_rows('y')\n")
+        p = checker.check_packet(self.root, "WORKTREE")
         self.assertEqual(p["bundle"]["claims"], [])
         ok, lines = packet.verify_packet(p, self.root)
         self.assertTrue(ok, "\n".join(lines))
@@ -107,8 +109,10 @@ class PacketTest(unittest.TestCase):
         r = subprocess.run(
             [sys.executable, "-m", "packet_test", "belong", "verify", str(pkt), str(self.root)],
             capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("PACKET HOLDS", r.stdout)
+        # The flagged leg reproduces, so verify fails (exit 1):
+        # reproducing a failure is not holding.
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("PACKET FAILS", r.stdout)
 
 
 if __name__ == "__main__":

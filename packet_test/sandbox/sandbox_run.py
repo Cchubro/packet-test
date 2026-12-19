@@ -39,7 +39,11 @@ the run is refused (exit 3). Enforcement is a watchdog polling every
 allowance plus reserve (catches writers to unlinked files, which the
 directory walk cannot see), or free space under the floor each kill
 the run (exit 125). The sandbox root tmpfs is size-capped at the disk
-cap and /tmp at min(256 MB, cap), so no writable surface is unbounded.
+cap, /tmp and /dev/shm at min(256 MB, cap), and /dev itself is
+remounted read-only after bwrap populates the device nodes (the
+--dev tmpfs is otherwise an unsized ~half-RAM writable surface);
+the preflight probe asserts /dev refuses writes and every writable
+tmpfs is at most the disk cap, so no writable surface is unbounded.
 Polling means a fast writer can overshoot by what it writes between
 polls; the reserve and floor absorb that overshoot so the host
 filesystem is not filled. The cap bounds host-disk damage; it is not a
@@ -78,7 +82,9 @@ LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.py
 REAL_GIT = "/usr/lib/git-core/git.real"
 GIT_SHIM = os.path.exists(REAL_GIT) and os.path.basename(
     os.path.realpath("/usr/bin/git")) != "git"
-REFUSED_ENV = ("TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+REFUSED_ENV = ("TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL",
+               "AUTH", "SESSION", "COOKIE", "BEARER", "DSN", "PRIVATE",
+               "DATABASE_URL", "REDIS_URL", "AMQP_URL", "SIGNING")
 # Loader/interpreter-startup vars: they change what code runs before the
 # command itself, so they never enter, credential-shaped or not.
 REFUSED_ENV_EXACT = {
@@ -86,9 +92,10 @@ REFUSED_ENV_EXACT = {
     "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "RUBYOPT",
     "RUBYLIB", "PERL5OPT", "PERL5LIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
     "BASH_ENV", "ENV", "ZDOTDIR", "GCONV_PATH", "HOSTALIASES", "NLSPATH",
+    "OPENSSL_CONF", "SSLKEYLOGFILE", "NETRC", "CURL_HOME", "WGETRC",
     "RESOLV_HOST_CONF", "TZDIR", "MALLOC_TRACE",
 }
-REFUSED_ENV_PREFIX = ("LD_", "DYLD_", "GIT_", "PYTHON")
+REFUSED_ENV_PREFIX = ("LD_", "DYLD_", "GIT_", "PYTHON", "OPENSSL_")
 # Runner-owned keys: caller --env must not override the sandbox's own
 # HOME/PATH/TMPDIR (audit 2026-12-17: values were unchecked).
 REFUSED_ENV_OWNED = {"HOME", "PATH", "TMPDIR", "PWD", "LC_CTYPE", "SHELL", "USER", "LOGNAME"}
@@ -126,11 +133,25 @@ def disk_headroom_ok(free_bytes, cap_bytes, workdir_bytes):
 # only if what it actually checks holds: credential/home paths absent,
 # /proc absent, network unreachable, uid != 0, capability effective set
 # empty, /usr and /deps (when present) not writable, and the environment
-# holds no keys beyond the runner's own plus caller-passed --env keys.
-# It does not check cap values, disk bounds, or the command itself.
+# holds no keys beyond the runner's own plus caller-passed --env keys,
+# /dev refuses writes, and /, /tmp, /dev/shm are each at most the disk
+# cap. It does not check the other cap values or the command itself.
 PROBE_TEMPLATE = r"""
-import ctypes, os, socket, sys
+import ctypes, os, shutil, socket, sys
 ok = True
+# Writable-surface bounds: /dev read-only (device nodes still work),
+# /dev/shm and /tmp and / size-capped at the disk cap.
+try:
+    with open("/dev/.sandbox-probe-write", "w"):
+        ok = False
+except OSError:
+    pass
+for _p in ["/", "/tmp", "/dev/shm"]:
+    try:
+        if shutil.disk_usage(_p).total > DISK_CAP_BYTES:
+            ok = False
+    except OSError:
+        ok = False
 for p in ["/home", "/proc/self/status"] + HOST_HOME_PATHS:
     if os.path.exists(p):
         ok = False
@@ -171,7 +192,7 @@ sys.exit(0 if ok else 1)
 """
 
 
-def probe_code(env_pairs):
+def probe_code(env_pairs, disk_mb=DEFAULT_DISK_MB):
     keys = {k for k, _ in env_pairs}
     # Host home paths are computed here, on the host, and embedded in the
     # probe only: inside the sandbox HOME points at /tmp, so expanduser
@@ -181,7 +202,8 @@ def probe_code(env_pairs):
     host_paths = [home, os.path.join(home, "private"),
                   os.path.join(home, ".ssh")]
     return (PROBE_TEMPLATE.replace("ALLOWED_ENV_KEYS", repr(keys))
-            .replace("HOST_HOME_PATHS", repr(host_paths)))
+            .replace("HOST_HOME_PATHS", repr(host_paths))
+            .replace("DISK_CAP_BYTES", str(disk_mb * MIB)))
 
 
 def refuse(msg):
@@ -207,7 +229,14 @@ def bwrap_argv(workdir, deps, env_pairs, disk_mb=DEFAULT_DISK_MB):
         "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
+        # --dev populates the device nodes on an unsized tmpfs;
+        # cap /dev/shm, then remount /dev read-only so the nodes
+        # work but nothing can be written there (audit 2026-12-19:
+        # /dev was a ~4 GB writable surface at --disk 64).
         "--dev", "/dev",
+        "--size", str(min(256, disk_mb) * 1024 * 1024),
+        "--tmpfs", "/dev/shm",
+        "--remount-ro", "/dev",
         "--size", str(min(256, disk_mb) * 1024 * 1024), "--tmpfs", "/tmp",
         "--bind", workdir, "/work",
         "--ro-bind", LAUNCHER, "/launcher.py",
@@ -256,6 +285,20 @@ def dir_size(path):
 
 
 
+def _starts_mid_utf8(data):
+    """True when data begins with UTF-8 continuation bytes (a
+    truncated multi-byte character)."""
+    return bool(data) and 0x80 <= data[0] < 0xC0
+
+
+def paths_overlap(a, b):
+    """True when two resolved dirs are equal or one contains the
+    other. --deps overlapping --workdir would make the read-only
+    deps mount writable through /work (or vice versa)."""
+    a, b = os.path.realpath(a), os.path.realpath(b)
+    return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
+
+
 class _CappedTail:
     """Drain a pipe keeping only the last OUTPUT_CAP bytes + total."""
     def __init__(self, stream):
@@ -270,9 +313,14 @@ class _CappedTail:
             if len(self.tail) > OUTPUT_CAP:
                 del self.tail[:len(self.tail) - OUTPUT_CAP]
     def emit(self, out):
+        tail = bytes(self.tail)
         if self.total > OUTPUT_CAP:
             out.write(f"sandbox-run: output truncated: showing last {OUTPUT_CAP} of {self.total} bytes\n".encode())
-        out.write(bytes(self.tail))
+            # The tail may start mid-UTF-8-sequence; drop the partial
+            # leading character instead of emitting replacement chars.
+            tail = tail.decode("utf-8", "ignore").encode("utf-8") \
+                if _starts_mid_utf8(tail) else tail
+        out.write(tail)
         out.flush()
 
 
@@ -329,6 +377,10 @@ def main(argv=None):
         deps, err = check_dir(args.deps, "deps")
         if err:
             return refuse(err)
+        if paths_overlap(deps, workdir):
+            return refuse("--deps overlaps --workdir; the read-only "
+                          "deps mount must not be writable through "
+                          "/work (or the reverse); command not run")
 
     # Disk headroom on the filesystem hosting the work dir (host /tmp):
     # the cap must fit inside it with room to spare, or a runaway writer
@@ -358,7 +410,8 @@ def main(argv=None):
     # this machine, this run, before the untrusted command. Any leak or
     # probe failure = do not run it.
     probe = subprocess.run(
-        [TIMEOUT, "10"] + base + ["/usr/bin/python3", "-c", probe_code(env_pairs)],
+        [TIMEOUT, "10"] + base + ["/usr/bin/python3", "-c",
+                                  probe_code(env_pairs, args.disk)],
         capture_output=True, text=True,
     )
     if probe.returncode != 0 or "SANDBOX-OK" not in probe.stdout:

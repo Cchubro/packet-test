@@ -8,8 +8,10 @@
               throwaway copy of the repo: no network, no home, caps on
               time/CPU/memory/disk/processes, fail-closed preflight.
               The copy excludes exactly what the receipt does not hash
-              (.git, caches, build output, .env credential files), so
-              nothing unhashed can run and no credential enters the box.
+              (.git, caches, build output, credential-shaped files),
+              so nothing unhashed can run and no credential enters
+              the box; prove refuses outright when credential-shaped
+              files are present, since a packet embeds the diff.
   result   -- lie-detector seals the sandbox run into a receipt, then
               the same command replays in a second fresh sandbox and
               five detectors judge whether the green check lied.
@@ -53,7 +55,8 @@ from .belong import checker, packet as belong_packet
 from .gitutil import run_git
 from .lie_detector.detectors import DETECTORS, KINDS, CheckContext
 from .lie_detector.hashing import (
-    EXCLUDED_DIRS, is_excluded, sha256_text, snapshot_tree)
+    EXCLUDED_DIRS, credential_files, is_excluded, sha256_text,
+    snapshot_tree)
 from .lie_detector.parse import parse_test_output
 from .lie_detector.receipt import _utcnow, build_receipt
 
@@ -147,16 +150,24 @@ def _copy_repo(repo: str, dest: str, disk_mb: int) -> int:
     return total
 
 
+# The sandbox runner is invoked by absolute path, never as
+# `-m packet_test...`: for `-m`, cwd is sys.path[0] ahead of
+# PYTHONPATH, so a repo under review containing a packet_test/
+# package would execute on the host before any sandboxing
+# (audit 2026-12-19, critical). -P + PYTHONSAFEPATH keep cwd and
+# the script dir off sys.path; cwd is the fresh temp dir anyway.
+SANDBOX_RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "sandbox", "sandbox_run.py")
+
+
 def _sandbox_run(repo: str, command: list[str], caps: dict) -> dict:
     """Run command once in the sandbox on a fresh copy of repo."""
-    pkg_parent = os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-           "PYTHONPATH": pkg_parent}
+           "PYTHONSAFEPATH": "1"}
     with tempfile.TemporaryDirectory(prefix="packet-test-") as td:
         work = os.path.join(td, "work")
         copied = _copy_repo(repo, work, caps["disk"])
-        argv = [sys.executable, "-m", "packet_test.sandbox.sandbox_run",
+        argv = [sys.executable, "-P", SANDBOX_RUNNER,
                 "--workdir", work,
                 "--timeout", str(caps["timeout"]),
                 "--cpu", str(caps["cpu"]),
@@ -167,7 +178,8 @@ def _sandbox_run(repo: str, command: list[str], caps: dict) -> dict:
         t0 = time.monotonic()
         try:
             r = subprocess.run(argv, capture_output=True, text=True,
-                               timeout=caps["timeout"] + 60, env=env)
+                               timeout=caps["timeout"] + 60, env=env,
+                               cwd=td)
         except subprocess.TimeoutExpired:
             raise ProveRefused(
                 "sandbox runner itself timed out; nothing was proven")
@@ -238,6 +250,38 @@ def _replayed(run: dict) -> dict:
     }
 
 
+def _diff_binding(repo: str, claim_packet: dict) -> tuple[bool, str]:
+    """The claim diff must describe the tree the behavior leg
+    copies: recomputed base -> worktree, plus no git-ignored files
+    riding into the sandbox unexamined (audit 2026-12-19 H12:
+    empty diff + dirty tree could hold)."""
+    inputs = claim_packet.get("inputs") or {}
+    bound, reason = checker.diff_binding(
+        repo, inputs.get("base_ref"), inputs.get("diff_text", ""))
+    if not bound:
+        return False, reason
+    top, prefix = checker.repo_prefix(repo)
+    if top is not None:
+        path_args = ["--", prefix] if prefix else ["--", "."]
+        r = run_git(top, "ls-files", "--others", "--ignored",
+                    "--exclude-standard", "-z", *path_args, timeout=30)
+        if r.returncode == 0:
+            ignored = []
+            for rel_top in r.stdout.split("\0"):
+                if not rel_top:
+                    continue
+                rel = rel_top[len(prefix) + 1:] if prefix and \
+                    rel_top.startswith(prefix + "/") else rel_top
+                if not is_excluded(os.path.join(repo, rel), repo):
+                    ignored.append(rel)
+            if ignored:
+                return False, (
+                    f"{len(ignored)} git-ignored file(s) enter the "
+                    "sandbox copy unexamined by the claim diff: "
+                    + ", ".join(sorted(ignored)[:5]))
+    return True, reason
+
+
 def prove(repo: str, diff: str, command: list[str], out: str,
           caps: dict, run_boundary: bool = True) -> tuple[dict, list[str]]:
     """Run all three legs and seal the packet. Returns (packet, lines).
@@ -248,6 +292,16 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         raise ProveRefused(f"repo {repo} does not exist")
     if not command:
         raise ProveRefused("no command given after --")
+    # Credential-shaped files never enter the sandbox copy or the
+    # snapshot, and a packet embeds the diff -- sealing around a
+    # credential file could share it. Refuse, naming paths only
+    # (contents are never read), before any leg runs.
+    creds = credential_files(repo)
+    if creds:
+        raise ProveRefused(
+            "credential-shaped file(s) in repo: " + ", ".join(creds)
+            + " -- remove them (or the credential directory) and "
+            "re-run; nothing was run, nothing was sealed")
     # Size gate before any leg runs: an over-cap tree refuses cleanly
     # instead of filling /tmp first.
     _copy_plan(repo, caps["disk"])
@@ -260,6 +314,7 @@ def prove(repo: str, diff: str, command: list[str], out: str,
     except SystemExit as exc:
         raise ProveRefused(f"claim leg could not run: {exc}") from exc
     bundle = claim_packet["bundle"]
+    diff_bound, binding_reason = _diff_binding(repo, claim_packet)
 
     # Leg 2: behavior. The command runs in the sandbox, twice, each
     # time on a fresh copy -- run A is sealed, run B is the replay the
@@ -290,7 +345,10 @@ def prove(repo: str, diff: str, command: list[str], out: str,
     flags = len(bundle.get("claims", []))
     must_confirm = bundle.get("must_confirm_total") or 0
     weakened = not run_boundary
-    holds = (flags == 0 and must_confirm == 0 and not weakened
+    holds = (flags == 0 and must_confirm == 0
+             and (bundle.get("unproven_claims") or 0) == 0
+             and diff_bound
+             and not weakened
              and run_a["exit_code"] == 0
              and report["verdict"] == "HOLDS")
     packet = {
@@ -301,6 +359,10 @@ def prove(repo: str, diff: str, command: list[str], out: str,
             "head": _git(repo, "rev-parse", "HEAD"),
             "dirty": bool(_git(repo, "status", "--porcelain")),
             "diff_spec": diff,
+            "base_ref": (claim_packet.get("inputs") or {}).get(
+                "base_ref"),
+            "diff_bound": diff_bound,
+            "diff_binding": binding_reason,
         },
         "command": command,
         "caps": caps,
@@ -344,6 +406,8 @@ def prove(repo: str, diff: str, command: list[str], out: str,
         f"cpu={caps['cpu']}s mem={caps['mem']}MB disk={caps['disk']}MB",
         f"claim: {flags} flag(s), must-confirm {must_confirm}, "
         f"risk {(bundle.get('risk') or {}).get('score')}",
+        f"diff binding: {'bound' if diff_bound else 'UNBOUND'} "
+        f"({binding_reason})",
         f"behavior: sandbox exit {run_a['exit_code']} "
         f"({run_a['duration_s']}s), replay exit {run_b['exit_code']} "
         f"({run_b['duration_s']}s), network off, preflight SANDBOX-OK",
@@ -459,6 +523,25 @@ def verify(packet_path: str, repo: str, replay: bool = True,
                 "(--allow-packet-caps to use the packet's budget)")
             caps = clamped
 
+    creds = credential_files(repo) if os.path.isdir(repo) else []
+    if creds:
+        lines.append("FAIL credential-shaped file(s) in repo: "
+                     + ", ".join(creds)
+                     + " -- excluded from copy/snapshot, so this "
+                     "tree is not the tree the packet can vouch for")
+        ok = False
+
+    bound, binding_reason = _diff_binding(repo, packet["legs"]["claim"])
+    sealed_bound = (packet.get("repo") or {}).get("diff_bound")
+    if not bound:
+        lines.append(f"FAIL diff binding: {binding_reason}")
+        ok = False
+    elif sealed_bound is not True:
+        lines.append("FAIL diff binding: sealed packet does not "
+                     "record a bound diff (resealing does not bind it)")
+        ok = False
+    else:
+        lines.append(f"diff binding ok ({binding_reason})")
     claim_ok, claim_lines = belong_packet.verify_packet(
         packet["legs"]["claim"], repo, rerun=rerun_claim)
     lines.append(f"claim: {'ok' if claim_ok else 'FAIL'}")
@@ -488,11 +571,45 @@ def verify(packet_path: str, repo: str, replay: bool = True,
         lines.append(f"  UNCHECKABLE [{item.get('kind')}] "
                      f"{item.get('detail')}")
     ok = ok and report["verdict"] == "HOLDS" and replay_error is None
-    # The sealed verdict is part of what verify re-derives: a packet
-    # that sealed a failing or weakened loop cannot verify as holding.
-    if not packet["verdict"]["holds"]:
+    # The sealed verdict is recomputed from the legs, never trusted:
+    # anyone can reseal, so flipping verdict.holds (or the counts,
+    # or weakened) and recomputing the digest must fail here even
+    # when every leg reproduces exactly as sealed.
+    bundle = (packet["legs"]["claim"] or {}).get("bundle") or {}
+    claim_inputs = (packet["legs"]["claim"] or {}).get("inputs") or {}
+    sealed_report = (packet["legs"]["result"] or {}).get(
+        "lie_report") or {}
+    behavior = packet["legs"].get("behavior") or {}
+    recomputed = {
+        "claim_flags": len(bundle.get("claims", [])),
+        "must_confirm": bundle.get("must_confirm_total") or 0,
+        "sandbox_exit_code": behavior.get("exit_code"),
+        "lie_verdict": sealed_report.get("verdict"),
+        "lies": len(sealed_report.get("lies", [])),
+        "uncheckable": len(sealed_report.get("uncheckable", [])),
+        "weakened": claim_inputs.get("boundary") is False,
+    }
+    recomputed["holds"] = (
+        recomputed["claim_flags"] == 0
+        and recomputed["must_confirm"] == 0
+        and (bundle.get("unproven_claims") or 0) == 0
+        and not recomputed["weakened"]
+        and recomputed["sandbox_exit_code"] == 0
+        and recomputed["lie_verdict"] == "HOLDS")
+    sealed = packet["verdict"]
+    mismatched = [k for k, v in recomputed.items()
+                  if sealed.get(k) != v]
+    if mismatched:
+        lines.append(
+            "FAIL sealed verdict does not recompute from the legs: "
+            + ", ".join(f"{k} sealed={sealed.get(k)!r} "
+                        f"recomputed={recomputed[k]!r}"
+                        for k in mismatched)
+            + " (resealing a flipped verdict does not make it hold)")
+        ok = False
+    elif not recomputed["holds"]:
         lines.append("sealed verdict: packet did not hold when sealed "
-                     f"({packet['verdict']})")
+                     f"({sealed})")
         ok = False
     if not replay or not rerun_claim:
         skipped = [name for name, ran in

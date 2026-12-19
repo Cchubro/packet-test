@@ -25,8 +25,14 @@ packet-test prove --repo . --diff WORKTREE --out packet.json \
 ```
 
 - **Claim**: the diff is checked against the project's own history
-  (the ledger), untracked new files included and recorded must-confirm
-  (stage a new file for a holding packet). Every flag carries
+  (the ledger, scanned from the diff's base ref — never from the tree
+  containing the change under review), untracked new files included
+  and recorded must-confirm (stage a new file for a holding packet).
+  Deleted, binary, renamed, and mode-changed files are must-confirm,
+  never invisible. The diff must describe the tree the behavior leg
+  copies: prove and verify recompute base → worktree and compare, so
+  an empty or unrelated diff over a dirty tree cannot hold, and
+  git-ignored files cannot ride into the sandbox unexamined. Every flag carries
   file:line evidence or it does not exist. Boundary probes for
   changed functions are generated and executed — inside the sandbox,
   never on your machine.
@@ -34,9 +40,13 @@ packet-test prove --repo . --diff WORKTREE --out packet.json \
   throwaway copy of the repo. No network, no home directory, caps on
   time/CPU/memory/disk/processes, and a fail-closed isolation
   preflight before anything untrusted runs. The copy excludes `.git`,
-  caches, build output, and `.env` credential files — exactly what
-  the receipt does not hash, so nothing unhashed runs and no
-  credential file enters the box. If the sandbox cannot prove
+  caches, build output, and credential-shaped files (`.env*`,
+  `.npmrc`, `id_rsa`, `*.pem`, `credentials.json`, `.aws/`, `.ssh/`,
+  …) — exactly what the receipt does not hash, so nothing unhashed
+  runs and no credential file enters the box. `prove` refuses
+  outright, naming the paths, when credential-shaped files are
+  present: a packet embeds the diff, and sealing around a
+  credential could share it. If the sandbox cannot prove
   isolation, the command does not run at all — there is no host
   fallback.
 - **Result**: the sandbox run is sealed into a receipt (command,
@@ -52,12 +62,17 @@ The reviewer does not trust the packet. They re-derive it:
 packet-test verify packet.json --repo .
 ```
 
-Digest recomputed, claim re-run from its embedded inputs, command
-replayed in a fresh sandbox, detectors re-judged. Verify prints the
+Digest recomputed, embedded ledger fresh-scan-verified against the
+base tree (a forged ledger does not reproduce), claim re-run from its
+embedded inputs, diff binding recomputed, command replayed in a fresh
+sandbox, detectors re-judged. Verify prints the
 exact command, diff spec, and caps the packet claims, and replays
 under caps clamped to the prove defaults unless you pass
 `--allow-packet-caps`. Exit 0 means the packet holds. Edit a verdict
-and the digest breaks — but be plain about the boundary: anyone can
+and the digest breaks; reseal it and verify still fails, because the
+verdict is recomputed from the legs and a reproduced failing leg
+(flags, must-confirm, `--no-boundary`) does not hold. But be plain
+about the boundary: anyone can
 seal a fresh packet for any command, so verify alone proves this
 packet, this command, and this repo agree, not that the command is
 the project's real test suite. Bind it yourself:
@@ -73,7 +88,7 @@ One path, no clone (Linux, Python ≥ 3.10, `bubblewrap` and
 [uv](https://docs.astral.sh/uv/) installed):
 
 ```bash
-uvx --from git+https://github.com/Cchubro/packet-test packet-test --help
+uvx --from git+https://github.com/Cchubro/packet-test@v0.2.1 packet-test --help
 ```
 
 ## Try it

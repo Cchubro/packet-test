@@ -75,8 +75,10 @@ def node_version() -> str | None:
 def _store_output(text: str) -> dict:
     if len(text.encode("utf-8", "replace")) <= MAX_STORED_OUTPUT:
         return {"text": text, "truncated": False}
+    # "ignore", not "replace": a cut through a multi-byte character
+    # drops the partial character instead of storing U+FFFD.
     kept = text.encode("utf-8", "replace")[:MAX_STORED_OUTPUT].decode(
-        "utf-8", "replace"
+        "utf-8", "ignore"
     )
     return {"text": kept, "truncated": True}
 

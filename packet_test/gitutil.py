@@ -77,3 +77,13 @@ def run_git(repo, *args, timeout=60):
     return subprocess.run(
         ["git", *_HARDENING, "-C", str(repo), *args],
         capture_output=True, text=True, timeout=timeout, env=git_env())
+
+
+def run_git_bytes(repo, *args, timeout=60):
+    """run_git with binary stdout (git archive extraction)."""
+    args = list(args)
+    if args and args[0] in _DIFF_SUBCOMMANDS:
+        args[1:1] = ["--no-ext-diff", "--no-textconv"]
+    return subprocess.run(
+        ["git", *_HARDENING, "-C", str(repo), *args],
+        capture_output=True, timeout=timeout, env=git_env())
