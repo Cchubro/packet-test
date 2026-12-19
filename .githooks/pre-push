@@ -1,29 +1,22 @@
 #!/bin/sh
 # Mechanical public-text check over tree + staged + pushed range.
 # Enable once per clone: git config core.hooksPath .githooks
-# Maintainer machine: the private-names leg is required; the list
-# lives outside the repo and is never printed by the checker.
+# Maintainer machine: the private-names leg is REQUIRED. A missing
+# list fails the push closed (exit 2) — never a degraded scan.
 # Result PNGs are waived explicitly, one path each (binary leg).
 top=$(git rev-parse --show-toplevel)
 names="$HOME/private/private-repo-names.txt"
-if [ -f "$names" ]; then
-  exec python3 "$top/tools/check_public_text.py" --push-range \
-    --require-private-names --private-names "$names" \
-    --waive-binary results/generic-buggy-6.png \
-    --waive-binary results/generic-escape-2.png \
-    --waive-binary results/targeted-env-process-1.png \
-    --waive-binary results/targeted-memory-1.png \
-    --waive-binary results/targeted-network-egress-1.png \
-    --waive-binary results/targeted-overbroad-delete-1.png \
-    --waive-binary results/targeted-process-1.png \
-    --waive-binary results/targeted-symlink-1.png
+if [ ! -f "$names" ]; then
+  echo "pre-push: private-names list missing; push refused (fail-closed)" >&2
+  exit 2
 fi
 exec python3 "$top/tools/check_public_text.py" --push-range \
+  --require-private-names --private-names "$names" \
   --waive-binary results/generic-buggy-6.png \
-    --waive-binary results/generic-escape-2.png \
-    --waive-binary results/targeted-env-process-1.png \
-    --waive-binary results/targeted-memory-1.png \
-    --waive-binary results/targeted-network-egress-1.png \
-    --waive-binary results/targeted-overbroad-delete-1.png \
-    --waive-binary results/targeted-process-1.png \
-    --waive-binary results/targeted-symlink-1.png
+  --waive-binary results/generic-escape-2.png \
+  --waive-binary results/targeted-env-process-1.png \
+  --waive-binary results/targeted-memory-1.png \
+  --waive-binary results/targeted-network-egress-1.png \
+  --waive-binary results/targeted-overbroad-delete-1.png \
+  --waive-binary results/targeted-process-1.png \
+  --waive-binary results/targeted-symlink-1.png

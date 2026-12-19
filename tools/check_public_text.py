@@ -27,8 +27,10 @@ Binary/non-UTF-8 files are hits (binary-unscanned), never skipped;
 Patterns are assembled from fragments so this file does not match
 itself; it is scanned like every other file (no basename exemption).
 """
+import hashlib
 import os
 import re
+import time
 import subprocess
 import sys
 import unicodedata
@@ -127,6 +129,23 @@ class Scanner:
         folded = _fold(name)
         if any(fn and fn in folded for fn, _ in self.names):
             self.hits.append(f"{label}: private-name in filename")
+
+
+NAMES_MAX_AGE_DAYS = 7  # maintainer weekly re-count cadence
+
+
+def private_names_meta(path):
+    """Provenance without names: count/age_days/sha256/stale."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        age = (time.time() - os.path.getmtime(path)) / 86400.0
+    except OSError:
+        return None
+    names = load_private_names(path)
+    return {"count": len(names), "age_days": round(age, 3),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "stale": bool(age > NAMES_MAX_AGE_DAYS or age < -1)}
 
 
 def load_private_names(path):
@@ -254,6 +273,20 @@ def main(argv):
         return 2
     try:
         names = load_private_names(names_path) if names_path else []
+        if names_path:
+            meta = private_names_meta(names_path)
+            if meta and meta["stale"]:
+                raise ScanError(
+                    "private-names list stale "
+                    f"(age_days={meta['age_days']} "
+                    f"count={meta['count']} "
+                    f"sha256={meta['sha256'][:12]}); "
+                    "re-count/regenerate before pushing")
+            if meta:
+                print(f"check_public_text: private-names "
+                      f"count={meta['count']} "
+                      f"age_days={meta['age_days']} "
+                      f"sha256={meta['sha256'][:12]}")
         sc = Scanner(names, waived)
         scan_tree(root, sc)
         scan_staged(root, sc)

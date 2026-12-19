@@ -154,6 +154,15 @@ included, stays in the sandbox.
   That is the detector doing its job; make the command deterministic
   or read the lie report and decide.
 
+## Maintainer push
+
+Pushes go through `tools/push_checked.sh` (scan first, push only on
+clean; the private-names leg is required and a stale list is
+refused). `.githooks/pre-push` carries the same scan for clones
+where `core.hooksPath` is set to `.githooks`, but a hook alone is
+never claimed as the gate: where hooksPath is unset or overridden
+it does not run, and the wrapper is the entry that fires.
+
 ## Lineage
 
 packet-test merges three tools into one loop:
